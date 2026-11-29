@@ -1,0 +1,112 @@
+"""唤醒助理的离线逻辑测试（不联网、不需要 API Key）。全部为虚构数据。"""
+import os
+import sys
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import assistant  # noqa: E402
+from assistant import (MAX_CHARS, build_context, call_llm, detect_return_event,  # noqa: E402
+                       enforce_length, offline_decide, scenario, LLMUnavailable)
+from insights import Segment, build_focus_blocks  # noqa: E402
+
+NOW = 1_750_000_000.0
+
+
+class ReturnEventTest(unittest.TestCase):
+    def test_meeting_scenario(self):
+        ev = detect_return_event(scenario("meeting", NOW), NOW)
+        self.assertIsNotNone(ev)
+        self.assertEqual(ev.breakpoint.process, "Code.exe")
+        self.assertGreaterEqual(ev.away_sec, 3600)
+        self.assertEqual(len(ev.breakpoint.interruptions), 2)
+
+    def test_short_absence_stays_silent(self):
+        """离开断点不到 5 分钟，不打扰。"""
+        segs = [Segment(NOW - 1500, NOW - 120, "active", "Code.exe", "a.py - VS Code"),
+                Segment(NOW - 120, NOW, "idle", "[空闲]", "")]
+        self.assertIsNone(detect_return_event(build_focus_blocks(segs), NOW))
+
+    def test_no_deep_work_stays_silent(self):
+        segs = [Segment(NOW - 3000, NOW - 2970, "active", "chat.exe", "群"),
+                Segment(NOW - 2970, NOW, "idle", "[空闲]", "")]
+        self.assertIsNone(detect_return_event(build_focus_blocks(segs), NOW))
+
+    def test_context_has_no_paths_or_timestamps(self):
+        ev = detect_return_event(scenario("meeting", NOW), NOW)
+        text = str(build_context(ev))
+        self.assertNotIn("\\", text)
+        self.assertNotIn(str(int(NOW))[:6], text)
+        self.assertIn("insights.py", text)
+
+
+class OfflineDecisionTest(unittest.TestCase):
+    def test_clear_title_reminds_within_limit(self):
+        for name in ("meeting", "lunch"):
+            ev = detect_return_event(scenario(name, NOW), NOW)
+            result = offline_decide(ev)
+            self.assertEqual(result["action"], "remind")
+            self.assertLessEqual(len(result["message"]), MAX_CHARS, result["message"])
+
+    def test_vague_title_asks(self):
+        ev = detect_return_event(scenario("vague", NOW), NOW)
+        result = offline_decide(ev)
+        self.assertEqual(result["action"], "ask")
+        self.assertLessEqual(len(result["message"]), 20)
+
+    def test_enforce_length(self):
+        self.assertEqual(len(enforce_length("字" * 80, MAX_CHARS)), MAX_CHARS)
+        self.assertEqual(enforce_length("短句\n", MAX_CHARS), "短句")
+
+
+class LLMFallbackTest(unittest.TestCase):
+    def test_missing_key_raises_unavailable(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(LLMUnavailable):
+                call_llm({"x": 1})
+
+    def test_load_env_does_not_override(self):
+        tmp = Path(__file__).with_name("_tmp.env")
+        tmp.write_text("FOO_TEST_KEY=from_file\n# 注释\nBAR_TEST_KEY='quoted'\n", encoding="utf-8")
+        try:
+            with mock.patch.dict(os.environ, {"FOO_TEST_KEY": "from_env"}, clear=False):
+                assistant.load_env(tmp)
+                self.assertEqual(os.environ["FOO_TEST_KEY"], "from_env")
+                self.assertEqual(os.environ["BAR_TEST_KEY"], "quoted")
+        finally:
+            tmp.unlink()
+            os.environ.pop("BAR_TEST_KEY", None)
+
+
+class SilentGuaranteeTest(unittest.TestCase):
+    """产品底线：纯后台、零打扰。不弹窗、不抢焦点、不等待输入。"""
+
+    SRC = Path(assistant.__file__).read_text(encoding="utf-8")
+
+    def test_no_interactive_apis_in_source(self):
+        for banned in ("tkinter", "input(", "simpledialog", "messagebox", "-topmost",
+                       "MessageBox", "getpass", "msvcrt"):
+            self.assertNotIn(banned, self.SRC, f"assistant.py 不允许出现交互代码：{banned}")
+
+    def test_every_scenario_exits_without_waiting(self):
+        """stdin 一直开着却永远不写入：只要脚本试图等用户输入，就会卡住并超时失败。"""
+        import subprocess
+        script = str(Path(assistant.__file__))
+        for name in ("meeting", "lunch", "vague"):
+            proc = subprocess.Popen(
+                [sys.executable, script, "demo", "--scenario", name, "--offline"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                out, err = proc.communicate(timeout=15)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                self.fail(f"场景 {name} 在等待输入，违反零打扰原则")
+            self.assertEqual(proc.returncode, 0, err.decode("utf-8", "replace"))
+            self.assertIn("来源", out.decode("utf-8", "replace"))
+
+
+if __name__ == "__main__":
+    unittest.main()

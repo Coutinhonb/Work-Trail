@@ -1,0 +1,2 @@
+# 仅「唤醒助理」(assistant.py) 需要。记录器 tracker.py / insights.py 依旧零依赖。
+anthropic>=1.0
