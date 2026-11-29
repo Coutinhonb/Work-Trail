@@ -1,0 +1,475 @@
+"""
+Work Trail —— Windows 工作轨迹记录器（PoC）
+
+静默记录当前前台窗口的「进程名 + 窗口标题」及停留时长，存入同目录 timeline.db。
+仅依赖 Python 标准库（ctypes 直接调用 Win32 API），无需安装第三方包。
+
+用法：
+    python tracker.py run                 # 持续记录，Ctrl+C 停止
+    python tracker.py run --duration 20   # 记录 20 秒后自动停止
+    python tracker.py show                # 打印最近一次会话的时间线
+    python tracker.py show --all          # 打印全部时间线
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import ctypes.wintypes as wt
+import sqlite3
+import sys
+import time
+import unicodedata
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+
+DB_PATH = Path(__file__).resolve().with_name("timeline.db")
+
+# ---------------------------------------------------------------------------
+# 默认参数
+# ---------------------------------------------------------------------------
+POLL_INTERVAL = 1.0      # 轮询间隔（秒）。1 秒一次的 Win32 调用开销可忽略不计
+DEBOUNCE_POLLS = 2       # 新窗口需连续出现 N 次才算真正切换（过滤 Alt+Tab 闪过的窗口）
+FLUSH_INTERVAL = 15.0    # 当前窗口每隔多少秒把结束时间写回数据库（防崩溃/断电丢数据）
+IDLE_THRESHOLD = 300.0   # 键鼠无操作超过多少秒视为「空闲/走神」
+SUSPEND_GAP = 10.0       # 两次轮询间隔超过该值，视为电脑睡眠过，切断当前片段
+
+# ---------------------------------------------------------------------------
+# Win32 API 声明
+# ---------------------------------------------------------------------------
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+IDLE_PRIORITY_CLASS = 0x00000040
+ProcessPowerThrottling = 4
+PROCESS_POWER_THROTTLING_EXECUTION_SPEED = 0x1
+
+user32.GetForegroundWindow.restype = wt.HWND
+user32.GetForegroundWindow.argtypes = []
+user32.GetWindowTextLengthW.restype = ctypes.c_int
+user32.GetWindowTextLengthW.argtypes = [wt.HWND]
+user32.GetWindowTextW.restype = ctypes.c_int
+user32.GetWindowTextW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
+user32.GetWindowThreadProcessId.restype = wt.DWORD
+user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+
+WNDENUMPROC = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+user32.EnumChildWindows.restype = wt.BOOL
+user32.EnumChildWindows.argtypes = [wt.HWND, WNDENUMPROC, wt.LPARAM]
+
+
+class LASTINPUTINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wt.UINT), ("dwTime", wt.DWORD)]
+
+
+user32.GetLastInputInfo.restype = wt.BOOL
+user32.GetLastInputInfo.argtypes = [ctypes.POINTER(LASTINPUTINFO)]
+
+kernel32.OpenProcess.restype = wt.HANDLE
+kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+kernel32.QueryFullProcessImageNameW.restype = wt.BOOL
+kernel32.QueryFullProcessImageNameW.argtypes = [
+    wt.HANDLE, wt.DWORD, wt.LPWSTR, ctypes.POINTER(wt.DWORD)]
+kernel32.CloseHandle.restype = wt.BOOL
+kernel32.CloseHandle.argtypes = [wt.HANDLE]
+kernel32.GetTickCount.restype = wt.DWORD
+kernel32.GetCurrentProcess.restype = wt.HANDLE
+kernel32.SetPriorityClass.restype = wt.BOOL
+kernel32.SetPriorityClass.argtypes = [wt.HANDLE, wt.DWORD]
+
+
+class PROCESS_POWER_THROTTLING_STATE(ctypes.Structure):
+    _fields_ = [("Version", wt.ULONG), ("ControlMask", wt.ULONG), ("StateMask", wt.ULONG)]
+
+
+kernel32.SetProcessInformation.restype = wt.BOOL
+kernel32.SetProcessInformation.argtypes = [wt.HANDLE, ctypes.c_int, ctypes.c_void_p, wt.DWORD]
+
+
+# ---------------------------------------------------------------------------
+# 窗口信息采集（每一步都有兜底，绝不抛异常）
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class Snapshot:
+    state: str            # active=正常窗口 / idle=键鼠空闲 / no_window=无前台窗口(锁屏、桌面切换等)
+    process_name: str
+    exe_path: str
+    window_title: str
+    pid: int
+
+    @property
+    def key(self) -> tuple:
+        """用于判断「是不是同一个窗口」的标识。pid 不参与，避免同名进程重启被误判。"""
+        return (self.state, self.process_name, self.window_title)
+
+
+_exe_cache: dict[int, str] = {}
+
+
+def get_exe_path(pid: int) -> str:
+    """pid -> 可执行文件完整路径；失败返回空串。"""
+    if pid <= 0:
+        return ""
+    if pid in _exe_cache:
+        return _exe_cache[pid]
+    path = ""
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if handle:
+        try:
+            size = wt.DWORD(1024)
+            buf = ctypes.create_unicode_buffer(size.value)
+            if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                path = buf.value
+        finally:
+            kernel32.CloseHandle(handle)
+    if len(_exe_cache) > 512:          # 防止长期运行缓存无限增长
+        _exe_cache.clear()
+    if path:                           # 失败不缓存，下次还可重试
+        _exe_cache[pid] = path
+    return path
+
+
+def get_window_title(hwnd) -> str:
+    length = user32.GetWindowTextLengthW(hwnd)
+    if length <= 0:
+        return ""
+    buf = ctypes.create_unicode_buffer(length + 1)
+    user32.GetWindowTextW(hwnd, buf, length + 1)
+    return buf.value
+
+
+def get_pid(hwnd) -> int:
+    pid = wt.DWORD(0)
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return pid.value
+
+
+def resolve_uwp_pid(hwnd, host_pid: int) -> int:
+    """UWP 应用（计算器、设置等）的前台窗口属于 ApplicationFrameHost.exe，
+    真正的应用进程在它的子窗口里，这里把它找出来。"""
+    found = []
+
+    def _cb(child, _lparam):
+        child_pid = get_pid(child)
+        if child_pid and child_pid != host_pid:
+            found.append(child_pid)
+            return False
+        return True
+
+    user32.EnumChildWindows(hwnd, WNDENUMPROC(_cb), 0)
+    return found[0] if found else host_pid
+
+
+def get_idle_seconds() -> float:
+    info = LASTINPUTINFO()
+    info.cbSize = ctypes.sizeof(LASTINPUTINFO)
+    if not user32.GetLastInputInfo(ctypes.byref(info)):
+        return 0.0
+    # GetTickCount 是 32 位毫秒计数，约 49.7 天回绕一次，用掩码处理回绕
+    return ((kernel32.GetTickCount() - info.dwTime) & 0xFFFFFFFF) / 1000.0
+
+
+def take_snapshot(idle_threshold: float) -> Snapshot:
+    try:
+        if get_idle_seconds() >= idle_threshold:
+            return Snapshot("idle", "[空闲]", "", "", 0)
+
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return Snapshot("no_window", "[无前台窗口]", "", "", 0)
+
+        title = get_window_title(hwnd)
+        pid = get_pid(hwnd)
+        exe_path = get_exe_path(pid)
+        if exe_path.lower().endswith("applicationframehost.exe"):
+            real_pid = resolve_uwp_pid(hwnd, pid)
+            if real_pid != pid:
+                pid, exe_path = real_pid, get_exe_path(real_pid) or exe_path
+
+        if exe_path:
+            name = Path(exe_path).name
+        elif pid:
+            name = f"[未知进程:{pid}]"   # 通常是更高权限进程，拿不到路径
+        else:
+            name = "[未知进程]"
+        return Snapshot("active", name, exe_path, title or "[无标题]", pid)
+    except Exception as exc:  # noqa: BLE001  任何底层异常都兜底成「未知」
+        return Snapshot("active", "[采集失败]", "", f"{type(exc).__name__}", 0)
+
+
+# ---------------------------------------------------------------------------
+# 数据库
+# ---------------------------------------------------------------------------
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS sessions (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at    REAL NOT NULL,          -- Unix 时间戳（秒）
+    ended_at      REAL,                   -- 正常退出时写入；为空说明上次异常中断
+    poll_interval REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS activities (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id    INTEGER NOT NULL REFERENCES sessions(id),
+    start_ts      REAL NOT NULL,          -- 进入该窗口的时间
+    end_ts        REAL NOT NULL,          -- 离开该窗口的时间（进行中时定期刷新）
+    state         TEXT NOT NULL,          -- active / idle / no_window
+    process_name  TEXT NOT NULL,
+    exe_path      TEXT NOT NULL DEFAULT '',
+    window_title  TEXT NOT NULL DEFAULT '',
+    pid           INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_activities_start ON activities(start_ts);
+CREATE INDEX IF NOT EXISTS idx_activities_session ON activities(session_id);
+
+CREATE VIEW IF NOT EXISTS v_timeline AS
+SELECT
+    a.id,
+    a.session_id,
+    datetime(a.start_ts, 'unixepoch', 'localtime') AS start_time,
+    datetime(a.end_ts,   'unixepoch', 'localtime') AS end_time,
+    round(a.end_ts - a.start_ts, 1)                AS duration_sec,
+    a.state,
+    a.process_name,
+    a.window_title
+FROM activities a
+ORDER BY a.start_ts;
+"""
+
+
+def open_db(path: Path = DB_PATH) -> sqlite3.Connection:
+    conn = sqlite3.connect(path, timeout=5)
+    conn.execute("PRAGMA journal_mode=WAL")      # 写入不阻塞读取，且减少磁盘同步
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.executescript(SCHEMA)
+    conn.commit()
+    return conn
+
+
+# ---------------------------------------------------------------------------
+# 记录器主循环
+# ---------------------------------------------------------------------------
+class Tracker:
+    def __init__(self, conn: sqlite3.Connection, interval: float,
+                 idle_threshold: float, verbose: bool):
+        self.conn = conn
+        self.interval = interval
+        self.idle_threshold = idle_threshold
+        self.verbose = verbose
+        cur = conn.execute("INSERT INTO sessions(started_at, poll_interval) VALUES (?, ?)",
+                           (time.time(), interval))
+        conn.commit()
+        self.session_id = cur.lastrowid
+
+        self.current: Snapshot | None = None
+        self.current_row: int | None = None
+        self.current_start = 0.0
+        self.last_seen = 0.0
+        self.last_flush = 0.0
+        self.pending: Snapshot | None = None
+        self.pending_since = 0.0
+        self.pending_count = 0
+
+    # -- 片段开/关 ----------------------------------------------------------
+    def _open(self, snap: Snapshot, start: float) -> None:
+        cur = self.conn.execute(
+            "INSERT INTO activities(session_id, start_ts, end_ts, state, process_name,"
+            " exe_path, window_title, pid) VALUES (?,?,?,?,?,?,?,?)",
+            (self.session_id, start, start, snap.state, snap.process_name,
+             snap.exe_path, snap.window_title, snap.pid))
+        self.conn.commit()
+        self.current, self.current_row = snap, cur.lastrowid
+        self.current_start = self.last_seen = self.last_flush = start
+
+    def _close(self, end: float) -> None:
+        if self.current is None:
+            return
+        end = max(end, self.current_start)
+        self.conn.execute("UPDATE activities SET end_ts=? WHERE id=?", (end, self.current_row))
+        self.conn.commit()
+        if self.verbose:
+            print(f"  [{end - self.current_start:6.1f}s] {self.current.process_name} | "
+                  f"{self.current.window_title}", flush=True)
+        self.current = self.current_row = None
+
+    # -- 每次轮询 -----------------------------------------------------------
+    def tick(self) -> None:
+        now = time.time()
+        snap = take_snapshot(self.idle_threshold)
+
+        if self.current is None:
+            self._open(snap, now)
+            return
+
+        # 电脑睡眠/休眠后醒来：上一段只算到最后一次看到的时刻
+        if now - self.last_seen > SUSPEND_GAP:
+            self._close(self.last_seen)
+            self.pending = None
+            self._open(snap, now)
+            return
+
+        if snap.key == self.current.key:
+            self.last_seen = now
+            self.pending = None
+        else:
+            # 防抖：新窗口要连续出现 DEBOUNCE_POLLS 次才确认切换
+            if self.pending is not None and self.pending.key == snap.key:
+                self.pending_count += 1
+            else:
+                self.pending, self.pending_since, self.pending_count = snap, now, 1
+            if self.pending_count >= DEBOUNCE_POLLS:
+                switch_at = self.pending_since
+                self._close(switch_at)
+                self._open(self.pending, switch_at)
+                self.last_seen = now
+                self.pending = None
+                return
+
+        if now - self.last_flush >= FLUSH_INTERVAL:
+            self.conn.execute("UPDATE activities SET end_ts=? WHERE id=?",
+                              (self.last_seen, self.current_row))
+            self.conn.commit()
+            self.last_flush = now
+
+    def finish(self) -> None:
+        try:
+            self._close(time.time())
+        finally:
+            self.conn.execute("UPDATE sessions SET ended_at=? WHERE id=?",
+                              (time.time(), self.session_id))
+            self.conn.commit()
+
+    def run(self, duration: float | None) -> None:
+        deadline = time.monotonic() + duration if duration else None
+        next_tick = time.monotonic()
+        while deadline is None or time.monotonic() < deadline:
+            try:
+                self.tick()
+            except sqlite3.Error as exc:
+                # 数据库被占用等问题：跳过本轮，下一轮重试，不退出
+                print(f"[警告] 数据库写入失败，已跳过：{exc}", file=sys.stderr, flush=True)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[警告] 未预期错误，已跳过：{exc!r}", file=sys.stderr, flush=True)
+            # 按固定节拍睡眠，避免误差累积；落后太多则直接对齐到当前时刻
+            next_tick += self.interval
+            delay = next_tick - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
+            else:
+                next_tick = time.monotonic()
+
+
+def enable_power_saving() -> None:
+    """把自身进程设为最低优先级 + Windows EcoQoS（效率模式），失败也无所谓。"""
+    try:
+        proc = kernel32.GetCurrentProcess()
+        kernel32.SetPriorityClass(proc, IDLE_PRIORITY_CLASS)
+        state = PROCESS_POWER_THROTTLING_STATE(
+            1, PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_EXECUTION_SPEED)
+        kernel32.SetProcessInformation(proc, ProcessPowerThrottling,
+                                       ctypes.byref(state), ctypes.sizeof(state))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def cmd_run(args) -> None:
+    enable_power_saving()
+    conn = open_db()
+    tracker = Tracker(conn, args.interval, args.idle, args.verbose)
+    print(f"开始记录（会话 #{tracker.session_id}），数据库：{DB_PATH.name}"
+          + (f"，{args.duration:g} 秒后自动停止" if args.duration else "，Ctrl+C 停止"),
+          flush=True)
+    cpu0, wall0 = time.process_time(), time.monotonic()
+    try:
+        tracker.run(args.duration)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        tracker.finish()
+        conn.close()
+    cpu, wall = time.process_time() - cpu0, time.monotonic() - wall0
+    print(f"记录结束：运行 {wall:.1f}s，消耗 CPU 时间 {cpu:.3f}s"
+          f"（平均占用约 {cpu / wall * 100 if wall else 0:.3f}% 单核）", flush=True)
+
+
+# ---------------------------------------------------------------------------
+# 时间线打印
+# ---------------------------------------------------------------------------
+def _width(s: str) -> int:
+    return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in s)
+
+
+def _fit(s: str, width: int) -> str:
+    """按终端显示宽度截断/补齐（中文占 2 格）。"""
+    out, w = "", 0
+    for c in s:
+        cw = 2 if unicodedata.east_asian_width(c) in "WF" else 1
+        if w + cw > width - (1 if _width(s) > width else 0):
+            out += "…"
+            w += 1
+            break
+        out, w = out + c, w + cw
+    return out + " " * max(0, width - w)
+
+
+def cmd_show(args) -> None:
+    if not DB_PATH.exists():
+        print("还没有数据库，请先运行：python tracker.py run")
+        return
+    conn = open_db()
+    if args.all:
+        rows = conn.execute("SELECT * FROM v_timeline").fetchall()
+        header = "全部时间线"
+    else:
+        sid = args.session or conn.execute("SELECT max(id) FROM sessions").fetchone()[0]
+        rows = conn.execute("SELECT * FROM v_timeline WHERE session_id=?", (sid,)).fetchall()
+        header = f"会话 #{sid} 时间线"
+    conn.close()
+
+    print(f"\n===== {header}（共 {len(rows)} 段）=====")
+    print(_fit("开始", 9) + _fit("结束", 9) + _fit("时长(s)", 9) + _fit("进程", 22) + "窗口标题")
+    print("-" * 100)
+    totals: dict[str, float] = {}
+    for _id, _sid, start, end, dur, _state, proc, title in rows:
+        print(_fit(start[11:], 9) + _fit(end[11:], 9) + _fit(f"{dur:.1f}", 9)
+              + _fit(proc, 22) + _fit(title, 60).rstrip())
+        totals[proc] = totals.get(proc, 0.0) + dur
+
+    if totals:
+        print("\n----- 按进程汇总 -----")
+        for proc, dur in sorted(totals.items(), key=lambda kv: -kv[1]):
+            print(_fit(proc, 26) + f"{dur:7.1f}s")
+
+
+def main() -> None:
+    # Windows 控制台可能是 GBK，遇到 emoji 等字符时替换掉，避免打印崩溃
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except Exception:  # noqa: BLE001
+            pass
+
+    parser = argparse.ArgumentParser(description="Windows 工作轨迹记录器（PoC）")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_run = sub.add_parser("run", help="开始记录")
+    p_run.add_argument("--duration", type=float, default=None, help="运行多少秒后自动停止")
+    p_run.add_argument("--interval", type=float, default=POLL_INTERVAL, help="轮询间隔（秒）")
+    p_run.add_argument("--idle", type=float, default=IDLE_THRESHOLD, help="空闲判定阈值（秒）")
+    p_run.add_argument("-v", "--verbose", action="store_true", help="每次切换窗口时打印")
+    p_run.set_defaults(func=cmd_run)
+
+    p_show = sub.add_parser("show", help="打印时间线")
+    p_show.add_argument("--session", type=int, default=None, help="指定会话编号")
+    p_show.add_argument("--all", action="store_true", help="打印全部会话")
+    p_show.set_defaults(func=cmd_show)
+
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

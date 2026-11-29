@@ -1,0 +1,57 @@
+# ============================================================
+#  隐私红线：以下内容绝不能进入版本控制
+# ============================================================
+
+# --- 本地工作轨迹数据库（含窗口标题等隐私） ---
+timeline.db
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# --- 环境配置 / 密钥 ---
+.env
+.env.*
+!.env.example
+*.env
+secrets.*
+*secret*
+*credential*
+*.key
+*.pem
+config.local.*
+settings.local.json
+
+# --- 日志与导出数据（可能含窗口标题） ---
+*.log
+logs/
+exports/
+*.csv
+
+# --- Python 虚拟环境 ---
+.venv/
+venv/
+env/
+ENV/
+.python-version
+
+# --- Python 缓存与构建产物 ---
+__pycache__/
+*.py[cod]
+*.pyd
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# --- 编辑器 / 系统 / 本地 AI 工具配置 ---
+.vscode/
+.idea/
+.claude/
+Thumbs.db
+Desktop.ini
+.DS_Store
