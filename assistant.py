@@ -16,16 +16,14 @@
     python assistant.py demo --offline            # 不调大模型，用本地规则生成提醒
     python assistant.py now                       # 用你真实的 timeline.db 试一次
 
-大模型配置：复制 .env.example 为 .env，填入 ANTHROPIC_API_KEY。
-需要 anthropic SDK（可选依赖，仅本文件使用）：pip install -r requirements-ai.txt
-没有 Key / 没装 SDK / 网络失败时，自动退回本地规则提醒，不会报错退出。
+大模型：DeepSeek（见 llm.py）。复制 .env.example 为 .env，填入 DEEPSEEK_API_KEY。
+没有 Key / 网络失败时，自动退回本地规则提醒，不会报错退出。全程零第三方依赖。
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 import time
 from collections import Counter
@@ -34,32 +32,15 @@ from pathlib import Path
 
 from insights import (FocusBlock, Segment, build_focus_blocks, find_breakpoint,
                       load_segments)
+from llm import LLMUnavailable, chat_json, load_env
 from tracker import DB_PATH, open_db
 
-ROOT = Path(__file__).resolve().parent
 MAX_CHARS = 50                 # 提醒最长字数
 AWAY_THRESHOLD = 300.0         # 离开断点至少 5 分钟才算「回归事件」，否则不打扰
-DEFAULT_MODEL = "claude-opus-5-5"
 
 # 标题里只有这些泛泛的词时，几乎猜不出在干什么（本地兜底判断用）
 VAGUE_TITLES = {"", "[无标题]", "新标签页", "new tab", "微信", "qq", "桌面", "program manager",
                 "文件资源管理器", "此电脑", "开始", "搜索"}
-
-
-# ---------------------------------------------------------------------------
-# 配置：读取 .env（只用标准库，不依赖 python-dotenv）
-# ---------------------------------------------------------------------------
-def load_env(path: Path = ROOT / ".env") -> None:
-    if not path.exists():
-        return
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, _, value = line.partition("=")
-        key, value = key.strip(), value.strip().strip('"').strip("'")
-        if value and key not in os.environ:      # 已有的环境变量优先
-            os.environ[key] = value
 
 
 # ---------------------------------------------------------------------------
@@ -125,23 +106,17 @@ SYSTEM_PROMPT = f"""你是一个极度克制的工作助理，住在用户的电
 - 合理的下一步是什么。
 
 输出规则：
-1. action = "remind"：message 是一句不超过 {MAX_CHARS} 个汉字的提醒。格式参考：「你之前在 VS Code 里写 insights.py 投入了 40 分钟，中间被群聊打断，建议现在继续测试 recall 功能。」
+1. action = "remind"：message 是一句提醒，控制在 35 个字左右，**绝对不能超过 {MAX_CHARS} 个字符**（英文字母、数字、空格都算字符），超长会被截断。
+   格式参考（38 字）：「在 VS Code 写 insights.py 40 分钟，被群聊打断，建议继续测 recall。」
    - 可以把 Code.exe 这类进程名说成用户熟悉的软件名（VS Code、Chrome、微信等）。
    - 下一步建议必须能从标题推出来；推不出具体下一步，就只说「从这里接着做」，不要编造。
    - 不要寒暄，不要「欢迎回来」，不要表情符号，不要解释你的推理。
 2. action = "ask"：如果标题信息太少（如只有「微信」「新标签页」这类），连用户在做什么任务都猜不出，
    就不要硬猜，message 写一句不超过 15 个字的反问，帮用户自己回想，如「你刚才在微信里处理什么？」。
-   这句话只会被显示出来，用户不会回答你，所以不要写成要求用户回复的语气。"""
+   这句话只会被显示出来，用户不会回答你，所以不要写成要求用户回复的语气。
 
-RESPONSE_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "action": {"type": "string", "enum": ["remind", "ask"]},
-        "message": {"type": "string"},
-    },
-    "required": ["action", "message"],
-    "additionalProperties": False,
-}
+只输出一个 json 对象，不要任何其他文字，格式示例：
+{{"action": "remind", "message": "你之前在 VS Code 里写 insights.py 投入了 40 分钟，……"}}"""
 
 
 def build_user_message(ctx: dict) -> str:
@@ -149,51 +124,14 @@ def build_user_message(ctx: dict) -> str:
 
 
 # ---------------------------------------------------------------------------
-# 大模型调用（anthropic SDK，可选依赖）
+# 大模型调用（DeepSeek，见 llm.py）
 # ---------------------------------------------------------------------------
-class LLMUnavailable(Exception):
-    """没有 Key、没装 SDK、网络失败、被拒绝等 → 调用方退回本地规则。"""
-
-
 def call_llm(ctx: dict) -> dict:
-    try:
-        import anthropic
-    except ImportError as exc:
-        raise LLMUnavailable("没有安装 anthropic SDK（pip install -r requirements-ai.txt）") from exc
-    if not (os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN")):
-        raise LLMUnavailable("没有配置 ANTHROPIC_API_KEY（复制 .env.example 为 .env 并填写）")
-
-    client = anthropic.Anthropic(timeout=30.0, max_retries=1)
-    try:
-        response = client.beta.messages.create(
-            model=os.environ.get("WORKTRAIL_MODEL", DEFAULT_MODEL),
-            max_tokens=16000,
-            # 一句话的小任务，用低推理强度：更快、更省
-            output_config={"effort": "low",
-                           "format": {"type": "json_schema", "schema": RESPONSE_SCHEMA}},
-            # 安全分类器偶发误拒时，服务端自动换备用模型重试
-            betas=["server-side-fallback-2026-07-01"],
-            fallbacks="default",
-            system=SYSTEM_PROMPT,
-            messages=[{"role": "user", "content": build_user_message(ctx)}],
-        )
-    except anthropic.AuthenticationError as exc:
-        raise LLMUnavailable("API Key 无效") from exc
-    except anthropic.RateLimitError as exc:
-        raise LLMUnavailable("请求太频繁，被限流了") from exc
-    except anthropic.APIStatusError as exc:
-        raise LLMUnavailable(f"API 返回错误 {exc.status_code}：{exc.message}") from exc
-    except anthropic.APIConnectionError as exc:
-        raise LLMUnavailable("网络连接失败") from exc
-
-    if response.stop_reason == "refusal":
-        raise LLMUnavailable("模型拒绝了这次请求")
-    text = next((b.text for b in response.content if b.type == "text"), "")
-    try:
-        data = json.loads(text)
-    except json.JSONDecodeError as exc:
-        raise LLMUnavailable(f"模型输出无法解析：{text[:80]}") from exc
-    data["_model"] = response.model
+    data = chat_json(SYSTEM_PROMPT, build_user_message(ctx), max_tokens=200)
+    # JSON 模式只保证「是 JSON」，不保证字段对：在代码里校验
+    if data.get("action") not in ("remind", "ask") or not isinstance(data.get("message"), str) \
+            or not data["message"].strip():
+        raise LLMUnavailable(f"模型输出字段不符合约定：{data}")
     return data
 
 
@@ -237,8 +175,15 @@ def offline_decide(ev: ReturnEvent) -> dict:
 
 
 def enforce_length(msg: str, limit: int) -> str:
+    """超长时优先在最后一个完整分句处截断（，；。），实在找不到再硬截加省略号。"""
     msg = msg.strip().replace("\n", "")
-    return msg if len(msg) <= limit else msg[:limit - 1] + "…"
+    if len(msg) <= limit:
+        return msg
+    head = msg[:limit]
+    cut = max(head.rfind(p) for p in "，,；;。")
+    if cut >= limit // 2:                 # 截断点太靠前会丢掉太多信息，那就硬截
+        return head[:cut] + "。"
+    return msg[:limit - 1] + "…"
 
 
 # ---------------------------------------------------------------------------

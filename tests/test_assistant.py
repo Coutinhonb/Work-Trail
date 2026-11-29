@@ -60,6 +60,10 @@ class OfflineDecisionTest(unittest.TestCase):
     def test_enforce_length(self):
         self.assertEqual(len(enforce_length("字" * 80, MAX_CHARS)), MAX_CHARS)
         self.assertEqual(enforce_length("短句\n", MAX_CHARS), "短句")
+        long = "你之前在 VS Code 里写 insights.py 投入了 40 分钟，中途被项目群聊打断，建议现在继续测试 recall 功能。"
+        cut = enforce_length(long, MAX_CHARS)
+        self.assertLessEqual(len(cut), MAX_CHARS)
+        self.assertTrue(cut.endswith("打断。"), cut)   # 在完整分句处截断，不会半个词
 
 
 class LLMFallbackTest(unittest.TestCase):
@@ -68,28 +72,33 @@ class LLMFallbackTest(unittest.TestCase):
             with self.assertRaises(LLMUnavailable):
                 call_llm({"x": 1})
 
-    def test_load_env_does_not_override(self):
-        tmp = Path(__file__).with_name("_tmp.env")
-        tmp.write_text("FOO_TEST_KEY=from_file\n# 注释\nBAR_TEST_KEY='quoted'\n", encoding="utf-8")
-        try:
-            with mock.patch.dict(os.environ, {"FOO_TEST_KEY": "from_env"}, clear=False):
-                assistant.load_env(tmp)
-                self.assertEqual(os.environ["FOO_TEST_KEY"], "from_env")
-                self.assertEqual(os.environ["BAR_TEST_KEY"], "quoted")
-        finally:
-            tmp.unlink()
-            os.environ.pop("BAR_TEST_KEY", None)
+    def test_wrong_fields_raise_unavailable(self):
+        """JSON 模式只保证是 JSON：字段不对也要退回本地规则。"""
+        for bad in ({"action": "shout", "message": "x"}, {"action": "remind"},
+                    {"action": "ask", "message": "  "}):
+            with self.subTest(bad), mock.patch("assistant.chat_json", return_value=bad):
+                with self.assertRaises(LLMUnavailable):
+                    call_llm({"x": 1})
+
+    def test_valid_fields_pass(self):
+        ok = {"action": "remind", "message": "接着写", "_model": "deepseek-flash"}
+        with mock.patch("assistant.chat_json", return_value=ok):
+            self.assertEqual(call_llm({"x": 1}), ok)
+
+
+ROOT = Path(assistant.__file__).resolve().parent
 
 
 class SilentGuaranteeTest(unittest.TestCase):
-    """产品底线：纯后台、零打扰。不弹窗、不抢焦点、不等待输入。"""
-
-    SRC = Path(assistant.__file__).read_text(encoding="utf-8")
+    """产品底线：纯后台、零打扰。不弹窗、不抢焦点、不等待输入。
+    扫描根目录下的全部 .py 源码，新增脚本自动纳入检查。"""
 
     def test_no_interactive_apis_in_source(self):
-        for banned in ("tkinter", "input(", "simpledialog", "messagebox", "-topmost",
-                       "MessageBox", "getpass", "msvcrt"):
-            self.assertNotIn(banned, self.SRC, f"assistant.py 不允许出现交互代码：{banned}")
+        for path in sorted(ROOT.glob("*.py")):
+            src = path.read_text(encoding="utf-8")
+            for banned in ("tkinter", "input(", "simpledialog", "messagebox", "-topmost",
+                           "MessageBox", "getpass", "msvcrt"):
+                self.assertNotIn(banned, src, f"{path.name} 不允许出现交互代码：{banned}")
 
     def test_every_scenario_exits_without_waiting(self):
         """stdin 一直开着却永远不写入：只要脚本试图等用户输入，就会卡住并超时失败。"""
