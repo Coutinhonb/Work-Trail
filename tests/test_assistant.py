@@ -144,6 +144,18 @@ class SilentGuaranteeTest(unittest.TestCase):
                 self.fail(f"habits.py {args} 在等待输入，违反零打扰原则")
             self.assertEqual(proc.returncode, 0, err.decode("utf-8", "replace"))
 
+    def test_assistant_last_exits_without_waiting(self):
+        import subprocess
+        proc = subprocess.Popen([sys.executable, str(ROOT / "assistant.py"), "last", "-n", "1"],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, env=UTF8_ENV)
+        try:
+            _, err = proc.communicate(timeout=15)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            self.fail("assistant.py last 在等待输入，违反零打扰原则")
+        self.assertEqual(proc.returncode, 0, err.decode("utf-8", "replace"))
+
 
 if __name__ == "__main__":
     unittest.main()

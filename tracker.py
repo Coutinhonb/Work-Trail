@@ -14,6 +14,8 @@ Work Trail —— Windows 工作轨迹记录器（PoC）
 
 同一时间只允许运行一个记录器（重复启动会直接退出），避免两份记录叠在一起。
 运行期间每小时检查一次长期画像（habits.py）是否过期，过期就在后台无窗口子进程里重建。
+离开电脑够久（空闲/锁屏/睡眠）后回来的那一刻，自动在后台调起 assistant.py 给一句回归提醒
+（右下角弹一条不抢焦点、自动消失的系统通知；同时打印在本控制台并写进 reminders.log）。
 """
 
 from __future__ import annotations
@@ -22,6 +24,7 @@ import argparse
 import ctypes
 import ctypes.wintypes as wt
 import sqlite3
+import subprocess
 import sys
 import time
 import unicodedata
@@ -45,6 +48,8 @@ FLUSH_INTERVAL = 15.0    # 当前窗口每隔多少秒把结束时间写回数�
 IDLE_THRESHOLD = 300.0   # 键鼠无操作超过多少秒视为「空闲/走神」
 SUSPEND_GAP = 10.0       # 两次轮询间隔超过该值，视为电脑睡眠过，切断当前片段
 MAINTENANCE_INTERVAL = 3600.0  # 每小时检查一次长期画像是否需要重建（只看文件时间戳，几乎零开销）
+RETURN_MIN_AWAY = 300.0   # 空闲/锁屏段至少 5 分钟（加上 5 分钟的空闲判定 ≈ 离开 10 分钟）才算「回归」
+RETURN_COOLDOWN = 900.0   # 两次自动提醒至少间隔 15 分钟，免得反复打扰
 MUTEX_NAME = r"Local\WorkTrail.Tracker"
 AUTOSTART_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 AUTOSTART_NAME = "WorkTrail"
@@ -303,8 +308,11 @@ class Tracker:
     def __init__(self, conn: sqlite3.Connection, interval: float,
                  idle_threshold: float, verbose: bool,
                  snapshot_fn: Callable[[float], Snapshot] = None,
-                 clock: Callable[[], float] = time.time):
-        """snapshot_fn / clock 可替换，测试时用假数据和假时钟驱动。"""
+                 clock: Callable[[], float] = time.time,
+                 on_return: Callable[[float], None] | None = None):
+        """snapshot_fn / clock 可替换，测试时用假数据和假时钟驱动。
+        on_return(回归时刻)：离开够久后回到电脑前的那一刻调用（见 _fire_return）。"""
+        self.on_return = on_return
         self.conn = conn
         self.interval = interval
         self.idle_threshold = idle_threshold
@@ -358,9 +366,12 @@ class Tracker:
 
         # 电脑睡眠/休眠后醒来：上一段只算到最后一次看到的时刻
         if now - self.last_seen > SUSPEND_GAP:
+            slept = now - self.last_seen
             self._close(self.last_seen)
             self.pending = None
             self._open(snap, now)
+            if snap.state == "active" and slept >= RETURN_MIN_AWAY:
+                self._fire_return(now)
             return
 
         # last_seen = 最近一次正常轮询的时刻。未确认的切换期间，时间仍算在当前段里，
@@ -384,10 +395,14 @@ class Tracker:
             needed = TITLE_DEBOUNCE_POLLS if same_app else DEBOUNCE_POLLS
             if self.pending_count >= needed:
                 switch_at = self.pending_since
+                was_away = (self.current.state != "active"
+                            and switch_at - self.current_start >= RETURN_MIN_AWAY)
                 self._close(switch_at)
                 self._open(self.pending, switch_at)
                 self.last_seen = now   # _open 会把它重置为 switch_at，这里改回当前时刻
                 self.pending = None
+                if was_away and self.current.state == "active":
+                    self._fire_return(switch_at)   # 已落库之后再通知，子进程读得到完整轨迹
                 return
 
         if now - self.last_flush >= FLUSH_INTERVAL:
@@ -395,6 +410,16 @@ class Tracker:
                               (self.last_seen, self.current_row))
             self.conn.commit()
             self.last_flush = now
+
+    def _fire_return(self, at: float) -> None:
+        """回归事件：离开（空闲/锁屏/睡眠）够久后，第一次确认回到了活跃窗口。
+        只调用回调，回调必须立刻返回（实际是起一个后台子进程）；回调出任何错都不影响记录。"""
+        if self.on_return is None:
+            return
+        try:
+            self.on_return(at)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[警告] 回归提醒启动失败，已跳过：{exc!r}", file=sys.stderr, flush=True)
 
     def finish(self) -> None:
         try:
@@ -478,13 +503,47 @@ def make_habits_maintenance() -> Callable[[], None] | None:
     return maintain
 
 
+def spawn_assistant(at: float):
+    """起一个后台子进程跑「assistant.py auto --at 回归时刻」，自己立刻返回。
+    tracker 有控制台时，子进程共用这个控制台（提醒直接打印在这里，不新开窗口）；
+    没有控制台时（开机自启的 pythonw），子进程也不带窗口。
+    两种情况下，子进程都会发一条系统通知（右下角，不抢焦点），并写进 reminders.log。"""
+    has_console = sys.stdout is not None and getattr(sys.stdout, "isatty", lambda: False)()
+    flags = subprocess.BELOW_NORMAL_PRIORITY_CLASS
+    if not has_console:
+        flags |= subprocess.CREATE_NO_WINDOW
+    out = None if has_console else subprocess.DEVNULL
+    return subprocess.Popen([sys.executable, str(Path(__file__).with_name("assistant.py")),
+                             "auto", "--at", f"{at:.3f}"],
+                            stdin=subprocess.DEVNULL, stdout=out, stderr=out,
+                            cwd=str(Path(__file__).parent), creationflags=flags)
+
+
+def make_return_hook(spawn: Callable[[float], object] = spawn_assistant,
+                     cooldown: float = RETURN_COOLDOWN,
+                     clock: Callable[[], float] = time.monotonic) -> Callable[[float], None]:
+    """回归事件 → 后台起助理。冷却期内、或上一个助理还没说完，就不再起新的。"""
+    state = {"child": None, "last": None}
+
+    def on_return(at: float) -> None:
+        child = state["child"]
+        if child is not None and getattr(child, "poll", lambda: 0)() is None:
+            return
+        if state["last"] is not None and clock() - state["last"] < cooldown:
+            return
+        state["last"] = clock()
+        state["child"] = spawn(at)
+    return on_return
+
+
 def cmd_run(args) -> None:
     if not acquire_single_instance():
         print("记录器已经在运行了（可能是开机自启的那个），本次直接退出。", flush=True)
         return
     enable_power_saving()
     conn = open_db()
-    tracker = Tracker(conn, args.interval, args.idle, args.verbose)
+    tracker = Tracker(conn, args.interval, args.idle, args.verbose,
+                      on_return=None if args.no_assistant else make_return_hook())
     print(f"开始记录（会话 #{tracker.session_id}），数据库：{DB_PATH.name}"
           + (f"，{args.duration:g} 秒后自动停止" if args.duration else "，Ctrl+C 停止"),
           flush=True)
@@ -598,6 +657,7 @@ def main() -> None:
     p_run.add_argument("--idle", type=float, default=IDLE_THRESHOLD, help="空闲判定阈值（秒）")
     p_run.add_argument("-v", "--verbose", action="store_true", help="每次切换窗口时打印")
     p_run.add_argument("--no-habits", action="store_true", help="不自动维护长期画像")
+    p_run.add_argument("--no-assistant", action="store_true", help="回到电脑前时不自动提醒")
     p_run.set_defaults(func=cmd_run)
 
     p_inst = sub.add_parser("install", help="开机自启（静默，无窗口）")

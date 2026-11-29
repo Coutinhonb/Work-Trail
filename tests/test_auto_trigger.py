@@ -1,0 +1,218 @@
+"""Phase 5：回到电脑前自动调起助理。全部为虚构数据、假时钟，数据库放在临时目录，不联网。"""
+import json
+import sys
+import tempfile
+import unittest
+from datetime import datetime
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import assistant  # noqa: E402
+import tracker  # noqa: E402
+from tracker import Snapshot, Tracker, make_return_hook, open_db  # noqa: E402
+
+T0 = datetime(2026, 11, 30, 9, 30).timestamp()      # 周一 09:30
+CODE = Snapshot("active", "Code.exe", "C:\\fake\\Code.exe",
+                "insights.py - demo-proj - Visual Studio Code", 1)
+WX = Snapshot("active", "Weixin.exe", "C:\\fake\\Weixin.exe", "项目群", 2)
+IDLE = Snapshot("idle", "[空闲]", "", "", 0)
+
+
+class FakeClock:
+    def __init__(self, t):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+
+def drive(conn, script, on_return, start=T0):
+    """script = [(秒数, 快照), ...]，每秒 tick 一次；返回 tracker。"""
+    clock = FakeClock(start)
+    snaps = iter([s for sec, s in script for _ in range(sec)])
+    holder = {"snap": None}
+
+    def snapshot_fn(_idle):
+        return holder["snap"]
+    t = Tracker(conn, 1.0, 300, False, snapshot_fn=snapshot_fn, clock=clock, on_return=on_return)
+    for snap in snaps:
+        holder["snap"] = snap
+        t.tick()
+        clock.t += 1
+    return t, clock
+
+
+class TrackerReturnHookTest(unittest.TestCase):
+    def test_long_idle_then_active_fires_once(self):
+        calls = []
+        drive(open_db(":memory:"), [(60, CODE), (600, IDLE), (30, CODE)], calls.append)
+        self.assertEqual(len(calls), 1)
+        self.assertAlmostEqual(calls[0], T0 + 660)          # 回到键盘的那一秒（防抖前的第一次）
+
+    def test_short_idle_stays_silent(self):
+        calls = []
+        drive(open_db(":memory:"), [(60, CODE), (200, IDLE), (30, CODE)], calls.append)
+        self.assertEqual(calls, [])
+
+    def test_switching_between_apps_is_not_a_return(self):
+        calls = []
+        drive(open_db(":memory:"), [(600, CODE), (600, WX), (60, CODE)], calls.append)
+        self.assertEqual(calls, [])
+
+    def test_wake_from_sleep_fires(self):
+        calls = []
+        t, clock = drive(open_db(":memory:"), [(60, CODE)], calls.append)
+        clock.t += 3600                                    # 合上盖子睡了一小时
+        t.snapshot_fn = lambda _i: CODE
+        t.tick()
+        self.assertEqual(calls, [clock.t])
+
+    def test_hook_errors_never_break_recording(self):
+        def boom(_at):
+            raise RuntimeError("助理坏了")
+        with mock.patch("sys.stderr"):
+            t, _ = drive(open_db(":memory:"), [(60, CODE), (600, IDLE), (30, WX)], boom)
+        states = [r[0] for r in t.conn.execute("SELECT state FROM activities ORDER BY id")]
+        self.assertEqual(states, ["active", "idle", "active"])
+
+
+class CooldownTest(unittest.TestCase):
+    def test_cooldown_and_running_child(self):
+        clock = FakeClock(0.0)
+        spawned = []
+
+        class Child:
+            running = True
+
+            def poll(self):
+                return None if self.running else 0
+
+        def spawn(at):
+            spawned.append(at)
+            return Child()
+        hook = make_return_hook(spawn, cooldown=900, clock=clock)
+        hook(1.0)
+        clock.t = 2000
+        hook(2.0)                                          # 上一个助理还在说话 → 不再起新的
+        self.assertEqual(spawned, [1.0])
+        Child.running = False
+        clock.t = 2500
+        hook(3.0)
+        clock.t = 2600
+        hook(4.0)                                          # 距上次 100 秒，冷却中
+        self.assertEqual(spawned, [1.0, 3.0])
+
+    def test_spawn_is_background_and_silent(self):
+        with mock.patch.object(tracker.subprocess, "Popen") as fake, \
+                mock.patch.object(tracker.sys, "stdout", None):
+            tracker.spawn_assistant(123.0)
+        args, kwargs = fake.call_args
+        self.assertEqual(args[0][-3:], ["auto", "--at", "123.000"])
+        self.assertEqual(kwargs["stdin"], tracker.subprocess.DEVNULL)
+        self.assertTrue(kwargs["creationflags"] & tracker.subprocess.CREATE_NO_WINDOW)
+
+
+class AutoRemindTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        d = Path(self.tmp.name)
+        self.db, self.profile, self.log = d / "t.db", d / "profile.json", d / "reminders.log"
+        self.profile.write_text(json.dumps({
+            "status": "ready", "built_at": datetime.fromtimestamp(T0).isoformat(),
+            "tags": {"golden_hours": {"evidence": {"start": "09:30", "end": "11:30"}},
+                     "interrupters": {"evidence": [{"app": "微信", "immunity": "低", "fail_rate": 0.5}]}}},
+            ensure_ascii=False), encoding="utf-8")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _remind(self, at):
+        with mock.patch("builtins.print"):
+            return assistant.auto_remind(at, offline=True, db_path=self.db,
+                                         profile_path=self.profile, log_path=self.log)
+
+    def test_end_to_end_tracker_triggers_guarded_reminder(self):
+        """真实 Tracker 写临时库 → 回归钩子 → auto_remind 读库 + 画像 → 护卫提醒写进日志。
+        回来时前台仍是原来的 VS Code 窗口，也要提醒（只看回归时刻之前的轨迹）。"""
+        results = []
+        conn = open_db(self.db)
+        drive(conn, [(1500, CODE), (40, WX), (900, CODE), (180, WX), (1200, IDLE), (20, CODE)],
+              lambda at: results.append(self._remind(at)))
+        conn.close()
+        self.assertEqual(len(results), 1)
+        self.assertIn("微信先放放", results[0])
+        self.assertIn("insights.py", results[0])
+        log = self.log.read_text(encoding="utf-8")
+        self.assertIn("护卫（黄金时段、微信）", log)
+
+    def test_nothing_worth_reminding_is_fully_silent(self):
+        conn = open_db(self.db)
+        _, clock = drive(conn, [(120, CODE), (900, IDLE)], None)
+        conn.close()
+        self.assertIsNone(self._remind(clock.t))
+        self.assertFalse(self.log.exists())
+
+    def test_wake_from_sleep_without_idle_segment(self):
+        conn = open_db(self.db)
+        _, clock = drive(conn, [(1800, CODE)], None)
+        conn.close()
+        msg = self._remind(clock.t + 3600)                  # 睡眠期间没有任何片段
+        self.assertIsNotNone(msg)
+        self.assertIn("insights.py", msg)
+
+    def test_notification_is_sent_with_guard_title(self):
+        conn = open_db(self.db)
+        _, clock = drive(conn, [(1500, CODE), (40, WX), (900, CODE), (180, WX), (1200, IDLE)], None)
+        conn.close()
+        with mock.patch.object(assistant, "notify_toast", return_value=True) as toast, \
+                mock.patch("builtins.print"):
+            msg = assistant.auto_remind(clock.t, offline=True, db_path=self.db,
+                                        profile_path=self.profile, log_path=self.log, notify=True)
+        title, body = toast.call_args[0]
+        self.assertIn("护卫模式（黄金时段、微信）", title)
+        self.assertEqual(body, msg)
+
+    def test_no_notification_when_silent(self):
+        conn = open_db(self.db)
+        _, clock = drive(conn, [(120, CODE), (900, IDLE)], None)
+        conn.close()
+        with mock.patch.object(assistant, "notify_toast") as toast:
+            self._remind(clock.t)
+        toast.assert_not_called()
+
+    def test_log_is_capped(self):
+        self.log.write_text("旧记录\n" * 60000, encoding="utf-8")
+        assistant.append_log("新记录", self.log)
+        self.assertLess(self.log.stat().st_size, assistant.LOG_MAX_BYTES)
+        self.assertTrue(self.log.read_text(encoding="utf-8").endswith("新记录\n"))
+
+
+class ToastTest(unittest.TestCase):
+    """系统通知：不带窗口、不等操作、文字走环境变量（不拼进脚本），失败只返回 False。"""
+
+    def test_toast_call_is_hidden_and_text_is_not_code(self):
+        tricky = "'; Remove-Item C:\\ -WhatIf; '<b>"
+        with mock.patch.object(assistant.subprocess, "run") as run, \
+                mock.patch.object(assistant.os, "name", "nt"):
+            run.return_value.returncode = 0
+            self.assertTrue(assistant.notify_toast("标题", tricky))
+        args, kwargs = run.call_args
+        self.assertIn("-NonInteractive", args[0])
+        self.assertTrue(kwargs["creationflags"] & assistant.subprocess.CREATE_NO_WINDOW)
+        self.assertEqual(kwargs["stdin"], assistant.subprocess.DEVNULL)
+        self.assertEqual(kwargs["env"]["WT_TOAST_BODY"], tricky)
+        self.assertNotIn("Remove-Item", " ".join(args[0]))
+        self.assertIn("silent=\"true\"", assistant.TOAST_PS)       # 静音
+
+    def test_toast_failures_never_raise(self):
+        for err in (FileNotFoundError("没有 powershell"),
+                    assistant.subprocess.TimeoutExpired("powershell", 15)):
+            with self.subTest(err), mock.patch.object(assistant.subprocess, "run", side_effect=err), \
+                    mock.patch.object(assistant.os, "name", "nt"):
+                self.assertFalse(assistant.notify_toast("t", "b"))
+
+
+if __name__ == "__main__":
+    unittest.main()

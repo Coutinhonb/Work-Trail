@@ -16,6 +16,9 @@
     python assistant.py demo --offline            # 不调大模型，用本地规则生成提醒
     python assistant.py demo --no-profile         # 冷启动：假装还没有长期画像
     python assistant.py now                       # 用你真实的 timeline.db 和 profile.json 试一次
+    python assistant.py last                      # 看最近 5 条自动提醒（-n 10 看更多）
+    python assistant.py auto --at <Unix秒>        # tracker 在你回到电脑前时自动调用，一般不用手动跑
+    python assistant.py toast-test                # 发一条测试通知，确认右下角能看到
 
 长期记忆（Phase 4）：读取 habits.py 生成的 profile.json。回归时如果正处在「黄金专注时段」，
 或者把你从断点拉走的正是你「免疫力低」的软件（如微信），就进入「护卫模式」：
@@ -30,7 +33,10 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import json
+import os
+import subprocess
 import sys
 import time
 from collections import Counter
@@ -344,6 +350,119 @@ def run_assistant(blocks: list[FocusBlock], now: float, args, profile: dict | No
 
 
 # ---------------------------------------------------------------------------
+# 自动触发（Phase 5）：tracker 发现你回到电脑前，就在后台起一个子进程跑「auto --at 回归时刻」
+# ---------------------------------------------------------------------------
+REMINDER_LOG = Path(__file__).resolve().with_name("reminders.log")   # 含窗口标题，已被 *.log 忽略
+LOG_MAX_BYTES = 200_000
+LOOKBACK = 4 * 3600
+
+
+def load_blocks_before(at: float, db_path: Path = DB_PATH) -> list[FocusBlock]:
+    """只取「回归时刻之前」的轨迹。你回来时前台往往还是原来那个窗口，
+    如果把回来之后的片段也算进去，断点会被当成「已经接上了」，助理就不会说话。"""
+    conn = open_db(db_path)
+    try:
+        rows = load_segments(conn, at - LOOKBACK)
+    finally:
+        conn.close()
+    segs = [Segment(s.start, min(s.end, at), s.state, s.process, s.title) for s in rows if s.start < at]
+    # 睡眠醒来时没有「空闲」片段：补一个离开占位，代表「现在」，断点才能落在它前面
+    if segs and at - segs[-1].end > 10:
+        segs.append(Segment(segs[-1].end, at, "idle", "[空闲]", ""))
+    return build_focus_blocks(segs)
+
+
+def append_log(line: str, path: Path = REMINDER_LOG) -> None:
+    try:
+        if path.exists() and path.stat().st_size > LOG_MAX_BYTES:
+            # 超过上限：只保留最新的、总共不超过上限一半的那些行
+            keep, size = [], 0
+            for ln in reversed(path.read_text(encoding="utf-8").splitlines()):
+                size += len(ln.encode("utf-8")) + 1
+                if size > LOG_MAX_BYTES // 2:
+                    break
+                keep.append(ln)
+            path.write_text("".join(ln + "\n" for ln in reversed(keep)), encoding="utf-8")
+        with path.open("a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass                        # 写不了日志也不影响提醒本身
+
+
+# Windows 系统通知（toast）：右下角滑出、几秒后自动收起，不抢焦点、不等操作、静音。
+# 零第三方依赖：调用系统自带的 Windows PowerShell，经 WinRT 接口发通知。
+# 文字通过环境变量传入、用 CreateTextNode 写进 XML，标题里有什么特殊字符都不会被当成代码执行。
+# 开着「请勿打扰 / 专注助手」时，系统会自动把它收进通知中心，不会弹出来。
+TOAST_APP_ID = r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe"
+TOAST_PS = r"""
+$ErrorActionPreference = 'Stop'
+[void][Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
+[void][Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime]
+$x = New-Object Windows.Data.Xml.Dom.XmlDocument
+$x.LoadXml('<toast duration="short"><visual><binding template="ToastGeneric"><text></text><text></text></binding></visual><audio silent="true"/></toast>')
+$t = $x.GetElementsByTagName('text')
+[void]$t.Item(0).AppendChild($x.CreateTextNode($env:WT_TOAST_TITLE))
+[void]$t.Item(1).AppendChild($x.CreateTextNode($env:WT_TOAST_BODY))
+$n = [Windows.UI.Notifications.ToastNotification]::new($x)
+$n.Tag = 'return'
+$n.Group = 'WorkTrail'
+$n.ExpirationTime = [DateTimeOffset]::Now.AddMinutes(30)
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($env:WT_TOAST_APP).Show($n)
+"""
+
+
+def notify_toast(title: str, body: str, timeout: float = 15) -> bool:
+    """发一条系统通知。成功返回 True；任何失败（非 Windows、PowerShell 被禁用、超时）都只返回 False。"""
+    if os.name != "nt":
+        return False
+    try:
+        encoded = base64.b64encode(TOAST_PS.encode("utf-16-le")).decode("ascii")
+        env = {**os.environ, "WT_TOAST_TITLE": title, "WT_TOAST_BODY": body,
+               "WT_TOAST_APP": TOAST_APP_ID}
+        r = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
+                            "-EncodedCommand", encoded],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           env=env, timeout=timeout, creationflags=subprocess.CREATE_NO_WINDOW)
+        return r.returncode == 0
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def auto_remind(at: float, offline: bool = False, db_path: Path = DB_PATH,
+                profile_path: Path = PROFILE_PATH, log_path: Path = REMINDER_LOG,
+                notify: bool = False) -> str | None:
+    """回归那一刻的一次提醒：有深度工作断点就打印一张卡片并写进日志；没有就彻底静默（什么都不打印）。
+    自动模式比手动 now 更严格：只为 ≥10 分钟的深度工作出声，零碎的小事不值得主动打扰。"""
+    blocks = load_blocks_before(at, db_path)
+    ev = detect_return_event(blocks, at)
+    if ev is None or not ev.breakpoint.is_deep:
+        return None
+    guard = guard_for(ev, load_profile(profile_path, at), at)
+    result = decide(ev, offline, guard)
+    remind = result["action"] == "remind"
+    msg = enforce_length(result["message"], MAX_CHARS if remind else 20)
+    source = result.get("_model", "")
+    shown_guard = guard if remind else None
+    show_card(msg, source, shown_guard)
+    mode = f" · 护卫（{'、'.join(guard.reasons)}）" if shown_guard and shown_guard.active else ""
+    append_log(f"{datetime.fromtimestamp(at):%Y-%m-%d %H:%M} | {source}{mode} | {msg}", log_path)
+    if notify:
+        title = "Work Trail" + (f" · 护卫模式（{'、'.join(guard.reasons)}）" if mode else " · 回归提醒")
+        notify_toast(title, msg)
+    return msg
+
+
+def show_last(n: int, path: Path = REMINDER_LOG) -> None:
+    if not path.exists():
+        print("还没有自动提醒记录。tracker 运行时，你离开电脑 10 分钟以上再回来，就会出现在这里。")
+        return
+    lines = path.read_text(encoding="utf-8").splitlines()[-n:]
+    print(f"===== 最近 {len(lines)} 条自动提醒 =====")
+    for line in reversed(lines):
+        print("  " + line)
+
+
+# ---------------------------------------------------------------------------
 # 演示场景（虚构数据，时间相对「现在」倒推）
 # ---------------------------------------------------------------------------
 def scenario(name: str, now: float) -> list[FocusBlock]:
@@ -415,7 +534,27 @@ def main() -> None:
         p.add_argument("--no-profile", action="store_true", help="不用长期画像（模拟冷启动）")
         if name == "demo":
             p.add_argument("--scenario", choices=["meeting", "lunch", "vague"], default="meeting")
+    p_auto = sub.add_parser("auto", help="（tracker 自动调用）对某个回归时刻给一句提醒")
+    p_auto.add_argument("--at", type=float, required=True, help="回归时刻（Unix 秒）")
+    p_auto.add_argument("--offline", action="store_true", help="不调大模型，用本地规则")
+    p_auto.add_argument("--no-notify", action="store_true", help="不发系统通知，只打印和写日志")
+    p_toast = sub.add_parser("toast-test", help="发一条测试通知，确认系统通知能正常显示")
+    p_last = sub.add_parser("last", help="看最近几条自动提醒")
+    p_last.add_argument("-n", type=int, default=5)
     args = parser.parse_args()
+
+    if args.cmd == "last":
+        show_last(args.n)
+        return
+    if args.cmd == "toast-test":
+        ok = notify_toast("Work Trail · 测试通知", "能看到这条，说明回归提醒会出现在右下角。")
+        print("已发送，请看屏幕右下角。" if ok else
+              "发送失败：可能 PowerShell 被禁用，或系统通知被关闭（设置 → 系统 → 通知）。")
+        return
+    if args.cmd == "auto":
+        if DB_PATH.exists():
+            auto_remind(args.at, args.offline, notify=not args.no_notify)
+        return
 
     now = time.time()
     if args.cmd == "demo":
