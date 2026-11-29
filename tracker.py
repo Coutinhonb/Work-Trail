@@ -23,14 +23,19 @@ import unicodedata
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import Callable
+
+from title_rules import clean_title
 
 DB_PATH = Path(__file__).resolve().with_name("timeline.db")
+SCHEMA_VERSION = 2
 
 # ---------------------------------------------------------------------------
 # 默认参数
 # ---------------------------------------------------------------------------
 POLL_INTERVAL = 1.0      # 轮询间隔（秒）。1 秒一次的 Win32 调用开销可忽略不计
-DEBOUNCE_POLLS = 2       # 新窗口需连续出现 N 次才算真正切换（过滤 Alt+Tab 闪过的窗口）
+DEBOUNCE_POLLS = 2       # 切到别的软件：需连续出现 N 次才算真正切换（过滤 Alt+Tab 闪过的窗口）
+TITLE_DEBOUNCE_POLLS = 5 # 同一软件内标题变了：需稳定 N 次才另起一段（过滤闪烁/滚动标题）
 FLUSH_INTERVAL = 15.0    # 当前窗口每隔多少秒把结束时间写回数据库（防崩溃/断电丢数据）
 IDLE_THRESHOLD = 300.0   # 键鼠无操作超过多少秒视为「空闲/走神」
 SUSPEND_GAP = 10.0       # 两次轮询间隔超过该值，视为电脑睡眠过，切断当前片段
@@ -96,13 +101,19 @@ class Snapshot:
     state: str            # active=正常窗口 / idle=键鼠空闲 / no_window=无前台窗口(锁屏、桌面切换等)
     process_name: str
     exe_path: str
-    window_title: str
+    window_title: str     # 原始标题
     pid: int
+    title_key: str = ""   # 清洗后的核心标题（见 title_rules.py）
+
+    def __post_init__(self):
+        if not self.title_key:
+            object.__setattr__(self, "title_key", clean_title(self.window_title))
 
     @property
     def key(self) -> tuple:
-        """用于判断「是不是同一个窗口」的标识。pid 不参与，避免同名进程重启被误判。"""
-        return (self.state, self.process_name, self.window_title)
+        """用于判断「是不是同一段工作」的标识：状态 + 进程名 + 清洗后的标题。
+        pid 不参与，避免同名进程重启被误判；原始标题不参与，避免未读数/进度跳动切碎时间线。"""
+        return (self.state, self.process_name, self.title_key)
 
 
 _exe_cache: dict[int, str] = {}
@@ -218,14 +229,18 @@ CREATE TABLE IF NOT EXISTS activities (
     state         TEXT NOT NULL,          -- active / idle / no_window
     process_name  TEXT NOT NULL,
     exe_path      TEXT NOT NULL DEFAULT '',
-    window_title  TEXT NOT NULL DEFAULT '',
-    pid           INTEGER NOT NULL DEFAULT 0
+    window_title  TEXT NOT NULL DEFAULT '',   -- 该段开始时的原始标题
+    pid           INTEGER NOT NULL DEFAULT 0,
+    title_key     TEXT NOT NULL DEFAULT ''    -- 清洗后的核心标题（v2 新增）
 );
 
 CREATE INDEX IF NOT EXISTS idx_activities_start ON activities(start_ts);
 CREATE INDEX IF NOT EXISTS idx_activities_session ON activities(session_id);
+"""
 
-CREATE VIEW IF NOT EXISTS v_timeline AS
+VIEW_SQL = """
+DROP VIEW IF EXISTS v_timeline;
+CREATE VIEW v_timeline AS
 SELECT
     a.id,
     a.session_id,
@@ -234,17 +249,35 @@ SELECT
     round(a.end_ts - a.start_ts, 1)                AS duration_sec,
     a.state,
     a.process_name,
-    a.window_title
+    a.title_key                                    AS title,
+    a.window_title                                 AS raw_title
 FROM activities a
 ORDER BY a.start_ts;
 """
 
 
-def open_db(path: Path = DB_PATH) -> sqlite3.Connection:
+def _migrate(conn: sqlite3.Connection) -> None:
+    """老数据库升级：v1 没有 title_key 列，补上并用清洗规则回填。"""
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    if version >= SCHEMA_VERSION:
+        return
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(activities)")}
+    if "title_key" not in cols:
+        conn.execute("ALTER TABLE activities ADD COLUMN title_key TEXT NOT NULL DEFAULT ''")
+    rows = conn.execute("SELECT id, window_title FROM activities WHERE title_key=''").fetchall()
+    conn.executemany("UPDATE activities SET title_key=? WHERE id=?",
+                     [(clean_title(t), i) for i, t in rows])
+    conn.executescript(VIEW_SQL)
+    conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+    conn.commit()
+
+
+def open_db(path: Path | str = DB_PATH) -> sqlite3.Connection:
     conn = sqlite3.connect(path, timeout=5)
     conn.execute("PRAGMA journal_mode=WAL")      # 写入不阻塞读取，且减少磁盘同步
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.executescript(SCHEMA)
+    _migrate(conn)
     conn.commit()
     return conn
 
@@ -252,15 +285,24 @@ def open_db(path: Path = DB_PATH) -> sqlite3.Connection:
 # ---------------------------------------------------------------------------
 # 记录器主循环
 # ---------------------------------------------------------------------------
+def _app(snap: Snapshot) -> tuple:
+    return (snap.state, snap.process_name)
+
+
 class Tracker:
     def __init__(self, conn: sqlite3.Connection, interval: float,
-                 idle_threshold: float, verbose: bool):
+                 idle_threshold: float, verbose: bool,
+                 snapshot_fn: Callable[[float], Snapshot] = None,
+                 clock: Callable[[], float] = time.time):
+        """snapshot_fn / clock 可替换，测试时用假数据和假时钟驱动。"""
         self.conn = conn
         self.interval = interval
         self.idle_threshold = idle_threshold
         self.verbose = verbose
+        self.snapshot_fn = snapshot_fn or take_snapshot
+        self.clock = clock
         cur = conn.execute("INSERT INTO sessions(started_at, poll_interval) VALUES (?, ?)",
-                           (time.time(), interval))
+                           (clock(), interval))
         conn.commit()
         self.session_id = cur.lastrowid
 
@@ -277,9 +319,9 @@ class Tracker:
     def _open(self, snap: Snapshot, start: float) -> None:
         cur = self.conn.execute(
             "INSERT INTO activities(session_id, start_ts, end_ts, state, process_name,"
-            " exe_path, window_title, pid) VALUES (?,?,?,?,?,?,?,?)",
+            " exe_path, window_title, pid, title_key) VALUES (?,?,?,?,?,?,?,?,?)",
             (self.session_id, start, start, snap.state, snap.process_name,
-             snap.exe_path, snap.window_title, snap.pid))
+             snap.exe_path, snap.window_title, snap.pid, snap.title_key))
         self.conn.commit()
         self.current, self.current_row = snap, cur.lastrowid
         self.current_start = self.last_seen = self.last_flush = start
@@ -292,13 +334,13 @@ class Tracker:
         self.conn.commit()
         if self.verbose:
             print(f"  [{end - self.current_start:6.1f}s] {self.current.process_name} | "
-                  f"{self.current.window_title}", flush=True)
+                  f"{self.current.title_key}", flush=True)
         self.current = self.current_row = None
 
     # -- 每次轮询 -----------------------------------------------------------
     def tick(self) -> None:
-        now = time.time()
-        snap = take_snapshot(self.idle_threshold)
+        now = self.clock()
+        snap = self.snapshot_fn(self.idle_threshold)
 
         if self.current is None:
             self._open(snap, now)
@@ -311,20 +353,30 @@ class Tracker:
             self._open(snap, now)
             return
 
+        # last_seen = 最近一次正常轮询的时刻。未确认的切换期间，时间仍算在当前段里，
+        # 所以每轮都要刷新；否则长时间滚动的标题会被误判成「电脑睡眠过」。
+        self.last_seen = now
+
         if snap.key == self.current.key:
-            self.last_seen = now
             self.pending = None
         else:
-            # 防抖：新窗口要连续出现 DEBOUNCE_POLLS 次才确认切换
-            if self.pending is not None and self.pending.key == snap.key:
+            # 防抖：新窗口要连续出现 N 次才确认切换。
+            # 同一软件内只是标题变了 → 要求更久的稳定期；闪烁/滚动的标题永远凑不够次数，
+            # 于是一直留在原来那一段里。
+            # 跨软件切换只要求「软件」稳定（目标软件标题在滚动也能正常确认切换）。
+            same_app = _app(snap) == _app(self.current)
+            if self.pending is not None and (
+                    self.pending.key == snap.key
+                    or (not same_app and _app(self.pending) == _app(snap))):
                 self.pending_count += 1
             else:
                 self.pending, self.pending_since, self.pending_count = snap, now, 1
-            if self.pending_count >= DEBOUNCE_POLLS:
+            needed = TITLE_DEBOUNCE_POLLS if same_app else DEBOUNCE_POLLS
+            if self.pending_count >= needed:
                 switch_at = self.pending_since
                 self._close(switch_at)
                 self._open(self.pending, switch_at)
-                self.last_seen = now
+                self.last_seen = now   # _open 会把它重置为 switch_at，这里改回当前时刻
                 self.pending = None
                 return
 
@@ -336,10 +388,10 @@ class Tracker:
 
     def finish(self) -> None:
         try:
-            self._close(time.time())
+            self._close(self.clock())
         finally:
             self.conn.execute("UPDATE sessions SET ended_at=? WHERE id=?",
-                              (time.time(), self.session_id))
+                              (self.clock(), self.session_id))
             self.conn.commit()
 
     def run(self, duration: float | None) -> None:
@@ -420,12 +472,14 @@ def cmd_show(args) -> None:
         print("还没有数据库，请先运行：python tracker.py run")
         return
     conn = open_db()
+    cols = "id, session_id, start_time, end_time, duration_sec, state, process_name, title"
     if args.all:
-        rows = conn.execute("SELECT * FROM v_timeline").fetchall()
+        rows = conn.execute(f"SELECT {cols} FROM v_timeline").fetchall()
         header = "全部时间线"
     else:
         sid = args.session or conn.execute("SELECT max(id) FROM sessions").fetchone()[0]
-        rows = conn.execute("SELECT * FROM v_timeline WHERE session_id=?", (sid,)).fetchall()
+        rows = conn.execute(f"SELECT {cols} FROM v_timeline WHERE session_id=?",
+                            (sid,)).fetchall()
         header = f"会话 #{sid} 时间线"
     conn.close()
 
