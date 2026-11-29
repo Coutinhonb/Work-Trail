@@ -11,6 +11,10 @@ timeline.db
 *.sqlite
 *.sqlite3
 
+# --- 长期偏好画像（Phase 3，含个人工作习惯，与数据库同级隐私） ---
+profile.json
+profile*.json
+
 # --- 环境配置 / 密钥 ---
 .env
 .env.*
