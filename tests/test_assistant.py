@@ -116,6 +116,19 @@ class SilentGuaranteeTest(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, err.decode("utf-8", "replace"))
             self.assertIn("来源", out.decode("utf-8", "replace"))
 
+    def test_canvas_exits_without_waiting(self):
+        import subprocess
+        proc = subprocess.Popen(
+            [sys.executable, str(ROOT / "canvas.py"), "today", "--demo", "--offline"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            out, err = proc.communicate(timeout=15)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            self.fail("canvas.py 在等待输入，违反零打扰原则")
+        self.assertEqual(proc.returncode, 0, err.decode("utf-8", "replace"))
+        self.assertIn("今日切片", out.decode("utf-8", "replace"))
+
 
 if __name__ == "__main__":
     unittest.main()
