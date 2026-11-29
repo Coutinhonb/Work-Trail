@@ -9,6 +9,11 @@ Work Trail —— Windows 工作轨迹记录器（PoC）
     python tracker.py run --duration 20   # 记录 20 秒后自动停止
     python tracker.py show                # 打印最近一次会话的时间线
     python tracker.py show --all          # 打印全部时间线
+    python tracker.py install             # 开机自启：登录后用 pythonw 静默运行，不显示窗口
+    python tracker.py uninstall           # 取消开机自启
+
+同一时间只允许运行一个记录器（重复启动会直接退出），避免两份记录叠在一起。
+运行期间每小时检查一次长期画像（habits.py）是否过期，过期就在后台无窗口子进程里重建。
 """
 
 from __future__ import annotations
@@ -39,6 +44,10 @@ TITLE_DEBOUNCE_POLLS = 5 # 同一软件内标题变了：需稳定 N 次才另�
 FLUSH_INTERVAL = 15.0    # 当前窗口每隔多少秒把结束时间写回数据库（防崩溃/断电丢数据）
 IDLE_THRESHOLD = 300.0   # 键鼠无操作超过多少秒视为「空闲/走神」
 SUSPEND_GAP = 10.0       # 两次轮询间隔超过该值，视为电脑睡眠过，切断当前片段
+MAINTENANCE_INTERVAL = 3600.0  # 每小时检查一次长期画像是否需要重建（只看文件时间戳，几乎零开销）
+MUTEX_NAME = r"Local\WorkTrail.Tracker"
+AUTOSTART_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+AUTOSTART_NAME = "WorkTrail"
 
 # ---------------------------------------------------------------------------
 # Win32 API 声明
@@ -47,6 +56,7 @@ user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+ERROR_ALREADY_EXISTS = 183
 IDLE_PRIORITY_CLASS = 0x00000040
 ProcessPowerThrottling = 4
 PROCESS_POWER_THROTTLING_EXECUTION_SPEED = 0x1
@@ -394,10 +404,19 @@ class Tracker:
                               (self.clock(), self.session_id))
             self.conn.commit()
 
-    def run(self, duration: float | None) -> None:
+    def run(self, duration: float | None, maintenance: Callable[[], None] | None = None,
+            maintenance_every: float = MAINTENANCE_INTERVAL) -> None:
+        """maintenance：低频维护任务（检查画像是否过期），启动时跑一次，之后每 maintenance_every 秒一次。"""
         deadline = time.monotonic() + duration if duration else None
         next_tick = time.monotonic()
+        next_maint = next_tick
         while deadline is None or time.monotonic() < deadline:
+            if maintenance and time.monotonic() >= next_maint:
+                next_maint = time.monotonic() + maintenance_every
+                try:
+                    maintenance()
+                except Exception as exc:  # noqa: BLE001  维护任务出任何问题都不影响记录
+                    print(f"[警告] 后台维护失败，已跳过：{exc!r}", file=sys.stderr, flush=True)
             try:
                 self.tick()
             except sqlite3.Error as exc:
@@ -427,7 +446,42 @@ def enable_power_saving() -> None:
         pass
 
 
+_mutex = None  # 进程活着就一直持有，退出时系统自动释放
+
+
+def acquire_single_instance() -> bool:
+    """用 Windows 命名互斥量保证只运行一个记录器。拿不到 API 时放行（宁可重复也不罢工）。"""
+    global _mutex
+    try:
+        kernel32.CreateMutexW.restype = wt.HANDLE
+        kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wt.BOOL, wt.LPCWSTR]
+        _mutex = kernel32.CreateMutexW(None, False, MUTEX_NAME)
+        return not (_mutex and ctypes.get_last_error() == ERROR_ALREADY_EXISTS)
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def make_habits_maintenance() -> Callable[[], None] | None:
+    """画像模块是可选的：导入失败（文件被删、有 bug）也只是不维护画像，记录照常。"""
+    try:
+        import habits
+    except Exception as exc:  # noqa: BLE001
+        print(f"[提示] 长期画像模块不可用，跳过自动重建：{exc!r}", file=sys.stderr, flush=True)
+        return None
+    child = None
+
+    def maintain() -> None:
+        nonlocal child
+        if child is not None and child.poll() is None:
+            return                                    # 上一次重建还没跑完
+        child = habits.spawn_background_build() or child
+    return maintain
+
+
 def cmd_run(args) -> None:
+    if not acquire_single_instance():
+        print("记录器已经在运行了（可能是开机自启的那个），本次直接退出。", flush=True)
+        return
     enable_power_saving()
     conn = open_db()
     tracker = Tracker(conn, args.interval, args.idle, args.verbose)
@@ -436,7 +490,7 @@ def cmd_run(args) -> None:
           flush=True)
     cpu0, wall0 = time.process_time(), time.monotonic()
     try:
-        tracker.run(args.duration)
+        tracker.run(args.duration, None if args.no_habits else make_habits_maintenance())
     except KeyboardInterrupt:
         pass
     finally:
@@ -445,6 +499,35 @@ def cmd_run(args) -> None:
     cpu, wall = time.process_time() - cpu0, time.monotonic() - wall0
     print(f"记录结束：运行 {wall:.1f}s，消耗 CPU 时间 {cpu:.3f}s"
           f"（平均占用约 {cpu / wall * 100 if wall else 0:.3f}% 单核）", flush=True)
+
+
+# ---------------------------------------------------------------------------
+# 开机自启：写入当前用户的注册表 Run 项（不需要管理员权限，任务管理器「启动应用」里可见可禁用）
+# ---------------------------------------------------------------------------
+def autostart_command() -> str:
+    exe = Path(sys.executable)
+    pyw = exe.with_name("pythonw.exe")             # pythonw = 没有控制台窗口的 Python
+    return f'"{pyw if pyw.exists() else exe}" "{Path(__file__).resolve()}" run'
+
+
+def cmd_install(args) -> None:
+    import winreg
+    cmd = autostart_command()
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, AUTOSTART_KEY) as key:
+        winreg.SetValueEx(key, AUTOSTART_NAME, 0, winreg.REG_SZ, cmd)
+    print(f"已设置开机自启：下次登录后静默记录。\n  启动命令：{cmd}\n"
+          "  想立刻开始，可以直接运行一次 python tracker.py run（重复启动会自动退出）。\n"
+          "  取消：python tracker.py uninstall（或在任务管理器 →「启动应用」里禁用 WorkTrail）")
+
+
+def cmd_uninstall(args) -> None:
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_KEY, 0, winreg.KEY_SET_VALUE) as key:
+            winreg.DeleteValue(key, AUTOSTART_NAME)
+        print("已取消开机自启。正在后台运行的那个记录器不受影响，可在任务管理器里结束 pythonw.exe。")
+    except FileNotFoundError:
+        print("本来就没有设置开机自启。")
 
 
 # ---------------------------------------------------------------------------
@@ -514,7 +597,13 @@ def main() -> None:
     p_run.add_argument("--interval", type=float, default=POLL_INTERVAL, help="轮询间隔（秒）")
     p_run.add_argument("--idle", type=float, default=IDLE_THRESHOLD, help="空闲判定阈值（秒）")
     p_run.add_argument("-v", "--verbose", action="store_true", help="每次切换窗口时打印")
+    p_run.add_argument("--no-habits", action="store_true", help="不自动维护长期画像")
     p_run.set_defaults(func=cmd_run)
+
+    p_inst = sub.add_parser("install", help="开机自启（静默，无窗口）")
+    p_inst.set_defaults(func=cmd_install)
+    p_uninst = sub.add_parser("uninstall", help="取消开机自启")
+    p_uninst.set_defaults(func=cmd_uninstall)
 
     p_show = sub.add_parser("show", help="打印时间线")
     p_show.add_argument("--session", type=int, default=None, help="指定会话编号")

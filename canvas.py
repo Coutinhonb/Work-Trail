@@ -132,6 +132,7 @@ class DayReport:
     interrupter_by_period: dict[str, Counter]
     leftovers: list[Leftover]
     ongoing: Task | None
+    baseline: dict | None = None           # 「平时」：前 14 天有效工作日的中位数（habits.baseline_for）
 
     @property
     def work_tasks(self) -> list[Task]:
@@ -207,6 +208,7 @@ VIBE_SYSTEM = f"""你是一个说话极简、眼光很准的工作搭档。用�
 - 具体：点出最主要的投入，以及最明显的问题或亮点（如某个时段被某个软件频繁打断、有任务被打断后没收尾）。
 - 诚实：数据不好就直说，不要客套、不要鸡汤、不要表情符号、不要「加油」。
 - 只根据给出的数据说话，不要编造标题里看不出来的细节。
+- 如果数据里有「平时_」开头的字段，可以拿今天和平时比（如「比平时碎得多」）；没有就不要提平时。
 - 参考语气：「今天写代码很专注，但下午被微信打断太多。」
 
 只输出一个 json 对象，不要任何其他文字，格式：{{"vibe": "……"}}"""
@@ -225,6 +227,8 @@ def vibe_payload(r: DayReport) -> dict:
         "碎片化指数_每小时被打断次数": round(r.frag_index, 1),
         "打断来源_按时段": {p: dict(c.most_common(3)) for p, c in r.interrupter_by_period.items()},
         "被打断后没收尾的任务": [l.task.name for l in r.leftovers],
+        **({"平时_专注总时长_分钟": m(r.baseline["focus_sec"]),
+            "平时_碎片化指数": r.baseline["frag_index"]} if r.baseline else {}),
     }
 
 
@@ -271,6 +275,19 @@ def _level(frag: float) -> str:
     return "低" if frag < 2 else "中" if frag < 4 else "高"
 
 
+def baseline_text(frag: float, b: dict) -> str:
+    usual, today = b["frag_index"], round(frag, 1)
+    head = f"过去 {b['days']} 个工作日的中位数是 {usual:.1f}"
+    if usual <= 0:
+        return head + "。"
+    ratio = today / usual
+    if ratio >= 1.5:
+        return f"{head}，今天是平时的 **{ratio:.1f} 倍**"
+    if ratio <= 0.67:
+        return f"{head}，今天比平时专注得多"
+    return f"{head}，今天和平时差不多"
+
+
 def render_markdown(r: DayReport, vibe: str, vibe_source: str) -> str:
     d = r.day
     lines = [f"# 今日切片 · {d:%Y-%m-%d} 周{WEEKDAYS[d.weekday()]}", ""]
@@ -278,7 +295,8 @@ def render_markdown(r: DayReport, vibe: str, vibe_source: str) -> str:
         return "\n".join(lines + ["> 今天还没有记录。先运行 `python tracker.py run` 吧。"])
 
     start, end = r.blocks[0].start, r.blocks[-1].end
-    lines += [f"> {fmt_time(start)} – {fmt_time(end)} · 专注 {fmt_dur(r.focus_sec)} · "
+    usual = f"（平时 {fmt_dur(r.baseline['focus_sec'])}）" if r.baseline else ""
+    lines += [f"> {fmt_time(start)} – {fmt_time(end)} · 专注 {fmt_dur(r.focus_sec)}{usual} · "
               f"离开电脑 {fmt_dur(r.away_sec)} · {len(r.work_tasks)} 个工作任务", ""]
 
     # 1. Top 3
@@ -299,6 +317,8 @@ def render_markdown(r: DayReport, vibe: str, vibe_source: str) -> str:
     if r.focus_sec >= 600:
         per = f"平均每专注 {fmt_dur(3600 / r.frag_index)} 被打断一次" if r.frag_index else "全天没有被打断"
         lines.append(f"- 今日指数：**{r.frag_index:.1f} 次/小时**（{_level(r.frag_index)}）— {per}")
+        if r.baseline:
+            lines.append(f"- 对比平时：{baseline_text(r.frag_index, r.baseline)}")
     if r.most_fragmented:
         t = r.most_fragmented
         who = "、".join(f"{a} {n} 次" for a, n in t.interrupters.most_common(3))
@@ -420,6 +440,11 @@ def main() -> None:
         day = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
     segs = demo_day(day) if args.demo else load_day(day)
     report = analyze(build_focus_blocks(segs), day)
+    try:
+        from habits import baseline_for          # 放在这里导入：画像模块出任何问题都不影响日报
+        report.baseline = baseline_for(day, demo=args.demo)
+    except Exception as exc:  # noqa: BLE001
+        print(f"（平时基线计算失败，已跳过：{exc!r}）", file=sys.stderr)
 
     if args.dry_run:
         print("===== 将要发给大模型的内容（system 提示词省略）=====")

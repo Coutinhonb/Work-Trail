@@ -87,6 +87,8 @@ class LLMFallbackTest(unittest.TestCase):
 
 
 ROOT = Path(assistant.__file__).resolve().parent
+# 子进程统一用 UTF-8 输出，测试结果不受终端代码页（GBK 等）影响
+UTF8_ENV = {**os.environ, "PYTHONIOENCODING": "utf-8"}
 
 
 class SilentGuaranteeTest(unittest.TestCase):
@@ -107,7 +109,7 @@ class SilentGuaranteeTest(unittest.TestCase):
         for name in ("meeting", "lunch", "vague"):
             proc = subprocess.Popen(
                 [sys.executable, script, "demo", "--scenario", name, "--offline"],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=UTF8_ENV)
             try:
                 out, err = proc.communicate(timeout=15)
             except subprocess.TimeoutExpired:
@@ -120,7 +122,7 @@ class SilentGuaranteeTest(unittest.TestCase):
         import subprocess
         proc = subprocess.Popen(
             [sys.executable, str(ROOT / "canvas.py"), "today", "--demo", "--offline"],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=UTF8_ENV)
         try:
             out, err = proc.communicate(timeout=15)
         except subprocess.TimeoutExpired:
@@ -128,6 +130,19 @@ class SilentGuaranteeTest(unittest.TestCase):
             self.fail("canvas.py 在等待输入，违反零打扰原则")
         self.assertEqual(proc.returncode, 0, err.decode("utf-8", "replace"))
         self.assertIn("今日切片", out.decode("utf-8", "replace"))
+
+    def test_habits_exits_without_waiting(self):
+        import subprocess
+        for args in (["build", "--demo", "--dry-run"], ["show", "--demo"]):
+            proc = subprocess.Popen(
+                [sys.executable, str(ROOT / "habits.py"), *args],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=UTF8_ENV)
+            try:
+                out, err = proc.communicate(timeout=15)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                self.fail(f"habits.py {args} 在等待输入，违反零打扰原则")
+            self.assertEqual(proc.returncode, 0, err.decode("utf-8", "replace"))
 
 
 if __name__ == "__main__":
