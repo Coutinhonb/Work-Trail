@@ -44,7 +44,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 
-from insights import (DEEP_FOCUS, FocusBlock, Segment, build_focus_blocks, load_segments)
+from insights import (DEEP_FOCUS, FocusBlock, Segment, absorb_passive, build_focus_blocks, load_segments)
 from distractions import target as distraction_target
 from llm import LLMUnavailable, chat_json, load_env
 from tracker import DB_PATH, open_db
@@ -56,6 +56,7 @@ PROFILE_MAX_AGE_DAYS = 30      # 画像超过 30 天没更新（tracker 很久�
 GOLDEN_MIN_LEFT = 10           # 黄金时段只剩不到 10 分钟，就不值得「护卫」了
 SESSION_BREAK = 5 * 60         # 连续工作段：在分心目标里待满 5 分钟，这一段就算断了
 BREAKPOINT_MAX_AGE = 90 * 60   # 断点必须在「离开」前 90 分钟内还在做；更早的事不再硬拽回去
+PICK_MIN = 3 * 60              # 连续工作段的「代表窗口」至少待满 3 分钟，免得路过 1 分钟的资源管理器顶替断点
 # 沟通软件、视频/社交网站（名单见 distractions.py）再久也不算「值得找回的工作」：
 # 回来提醒「接着聊微信」「接着刷视频」就翻车了。普通网页不排除。
 EXIT_SPOKE, EXIT_SILENT = 0, 10   # auto 子进程的退出码：tracker 据此判断这次算不算一次打扰（冷却）
@@ -74,7 +75,7 @@ class ReturnEvent:
     before: list[FocusBlock]      # 断点之前的专注块（最多 2 个）
     after: list[FocusBlock]       # 断点之后到现在发生的事（开会/离开/别的工作）
     away_sec: float               # 离开断点多久了
-    cut_by: FocusBlock | None = None   # 紧跟在断点后面的那一块：是谁把你从断点拉走的
+    cut_by: FocusBlock | None = None   # 断点之后、离开之前的第一个分心目标：是谁把你从断点拉走的
 
 
 def is_distraction(b: FocusBlock) -> bool:
@@ -93,12 +94,24 @@ def left_at(blocks: list[FocusBlock]) -> float:
     return t
 
 
-def work_session(blocks: list[FocusBlock], oldest: float) -> tuple[FocusBlock, int, list[FocusBlock]] | None:
+def exempt_targets(profile: dict | None) -> frozenset[str]:
+    """画像里免疫力「高」的分心目标（比如用微信对齐需求、聊完马上回去的人的微信）：它们是生产工具。"""
+    try:
+        return frozenset(x["app"] for x in profile["tags"]["interrupters"]["evidence"]
+                         if isinstance(x, dict) and x.get("immunity") == "高" and "app" in x)
+    except Exception:  # noqa: BLE001  没画像、被手改坏了：当作没有豁免
+        return frozenset()
+
+
+def work_session(blocks: list[FocusBlock], oldest: float,
+                 exempt: frozenset[str] = frozenset()) -> tuple[FocusBlock, int, list[FocusBlock]] | None:
     """离开前那一整段「连续做正事」：从离开那一刻往回走，跨过不同窗口（改不同文件、查不同网页）都算同一段；
     碰到离开电脑、或在分心目标里待了 ≥5 分钟（SESSION_BREAK），这一段就到头了。
     离开前那点分心（回了几分钟微信再走）不算中断，直接跳过。
-    整段正事累计 ≥10 分钟才算数。返回（代表这一段的块, 它的下标, 这一段里的其他窗口）。
-    代表块 = 最后在做的那件事（≥1 分钟），时长和起点换成整段的。"""
+    高免疫的分心目标（exempt）是生产工具：不截断这一段，但也不当断点、时长不算进正事；
+    紧跟在正事后面的那段高免疫目标，会把这一段的结束时间往后推（漂移从离开它那一刻才开始算）。
+    整段正事累计 ≥10 分钟才算数。返回（代表这一段的块, 这一段最后一块的下标, 这一段里的其他窗口）。
+    代表块 = 最近一个待满 3 分钟的窗口（没有就取最久的那个），起点、终点、时长换成整段的。"""
     members: list[tuple[int, FocusBlock]] = []
     for i in range(len(blocks) - 2, -1, -1):          # 最后一块是「现在」
         b = blocks[i]
@@ -108,7 +121,10 @@ def work_session(blocks: list[FocusBlock], oldest: float) -> tuple[FocusBlock, i
             if members:
                 break                                  # 再往前是上一次离开之前的事了
             continue
-        if is_distraction(b):
+        t = distraction_target(b.process, b.title)
+        if t:
+            if t in exempt:
+                continue
             if members and b.end - b.start >= SESSION_BREAK:
                 break
             continue
@@ -116,18 +132,26 @@ def work_session(blocks: list[FocusBlock], oldest: float) -> tuple[FocusBlock, i
     total = sum(b.active_sec for _, b in members)
     if total < DEEP_FOCUS:
         return None
-    pick_i, pick = next(((i, b) for i, b in members if b.is_focus), members[0])
-    merged = replace(pick, start=members[-1][1].start, active_sec=total,
+    pick_i, pick = next(((i, b) for i, b in members if b.active_sec >= PICK_MIN),
+                        max(members, key=lambda m: m[1].active_sec))
+    last_i, end = members[0][0], members[0][1].end
+    for k in range(last_i + 1, len(blocks) - 1):
+        x = blocks[k]
+        if x.state != "active" or distraction_target(x.process, x.title) not in exempt:
+            break
+        last_i, end = k, x.end
+    merged = replace(pick, start=members[-1][1].start, end=end, active_sec=total,
                      interruptions=[s for _, b in members for s in b.interruptions])
     others, seen = [], {pick.key}
     for _, b in members:                               # 由近到远，去重
         if b.is_focus and b.key not in seen:
             seen.add(b.key)
             others.append(b)
-    return merged, pick_i, others[:3][::-1]
+    return merged, last_i, others[:3][::-1]
 
 
-def find_return_breakpoint(blocks: list[FocusBlock]) -> tuple[FocusBlock, int, list[FocusBlock]] | None:
+def find_return_breakpoint(blocks: list[FocusBlock],
+                           exempt: frozenset[str] = frozenset()) -> tuple[FocusBlock, int, list[FocusBlock]] | None:
     """回归提醒用的断点（和 recall 用的 find_breakpoint 不同）。L1 回归提醒、L2–L4 分级提醒都用它。
     第一步看「离开前连续做正事的那一整段」（work_session，2026-12-03）：
       在 VS Code 里轮流改 5 个文件、每个 6 分钟，或查 6 个网页、每个 5 分钟 —— 单个窗口都不满 10 分钟，
@@ -138,11 +162,12 @@ def find_return_breakpoint(blocks: list[FocusBlock]) -> tuple[FocusBlock, int, l
         时长按回看窗口里的累计算，不能因为「已经接上了」就闭嘴；
       - 沟通软件、视频网站再久也跳过，继续往前找（写代码 → 微信 12 分钟 → 吃饭：提醒写代码）；
       - 断点最后一次出现必须在离开前 90 分钟内，更早的事不硬拽回去。
-    返回（合并了累计时长的断点块，它最后一次出现的下标，同一段工作里的其他窗口）。"""
+    exempt = 画像里免疫力「高」的分心目标（见 work_session）。
+    返回（合并了累计时长的断点块，这段工作最后一块的下标，同一段工作里的其他窗口）。"""
     if not blocks:
         return None
     oldest = left_at(blocks) - BREAKPOINT_MAX_AGE
-    session = work_session(blocks, oldest)
+    session = work_session(blocks, oldest, exempt)
     if session is not None:
         return session
     seen = set()
@@ -162,9 +187,10 @@ def find_return_breakpoint(blocks: list[FocusBlock]) -> tuple[FocusBlock, int, l
     return None
 
 
-def detect_return_event(blocks: list[FocusBlock], now: float) -> ReturnEvent | None:
+def detect_return_event(blocks: list[FocusBlock], now: float,
+                        exempt: frozenset[str] = frozenset()) -> ReturnEvent | None:
     """在「重新开始敲键盘」的那一刻调用。有值得找回的断点、且离开够久才返回事件。"""
-    found = find_return_breakpoint(blocks)
+    found = find_return_breakpoint(blocks, exempt)
     if found is None:
         return None
     bp, i, session = found
@@ -174,7 +200,15 @@ def detect_return_event(blocks: list[FocusBlock], now: float) -> ReturnEvent | N
     # 同一段连续工作里的其他窗口（改过的其他文件、查过的网页）优先；没有再取断点之前的专注块
     before = session or [b for b in blocks[:i] if b.is_focus and b.key != bp.key][-2:]
     after = [b for b in blocks[i + 1:] if b.is_focus or b.state != "active"]
-    return ReturnEvent(bp, before, after, away, blocks[i + 1] if i + 1 < len(blocks) else None)
+    # 是谁把你拉走的：断点之后、离开电脑之前，第一个分心目标（中间路过的资源管理器之类不算）
+    cut_by = None
+    for b in blocks[i + 1:]:
+        if b.state != "active":
+            break
+        if is_distraction(b):
+            cut_by = b
+            break
+    return ReturnEvent(bp, before, after, away, cut_by)
 
 
 # ---------------------------------------------------------------------------
@@ -238,8 +272,9 @@ def guard_for(ev: ReturnEvent, profile: dict | None, now: float) -> Guard | None
         pass
     try:
         if ev.cut_by is not None and ev.cut_by.state == "active":
-            from canvas import app_name        # 函数内导入：canvas 在顶部导入了本模块
-            cut = app_name(ev.cut_by.process)
+            # 画像按分心目标的显示名记账（「微信」「哔哩哔哩」），这里也必须用同一套名字，
+            # 不能用浏览器进程名（「Edge」永远对不上「哔哩哔哩」）
+            cut = distraction_target(ev.cut_by.process, ev.cut_by.title)
             for x in _evidence(profile, "interrupters") or []:
                 if x.get("app") == cut and x.get("immunity") == "低":
                     g.weak_app, g.weak_fail_rate = cut, float(x.get("fail_rate") or 0)
@@ -423,7 +458,7 @@ def show_card(message: str, source: str, guard: Guard | None = None) -> None:
 
 
 def run_assistant(blocks: list[FocusBlock], now: float, args, profile: dict | None = None) -> None:
-    ev = detect_return_event(blocks, now)
+    ev = detect_return_event(blocks, now, exempt_targets(profile))
     if ev is None:
         print("没有检测到需要提醒的回归事件（没有深度工作断点，或离开时间太短）。保持静默。")
         return
@@ -464,7 +499,8 @@ def load_blocks_before(at: float, db_path: Path = DB_PATH) -> list[FocusBlock]:
     # 睡眠醒来时没有「空闲」片段：补一个离开占位，代表「现在」，断点才能落在它前面
     if segs and at - segs[-1].end > 10:
         segs.append(Segment(segs[-1].end, at, "idle", "[空闲]", ""))
-    return build_focus_blocks(segs)
+    # 中途放手读文档、看视频的空闲还给那个窗口，免得一段连续的正事被切成几截（2026-12-03 第三轮体检）
+    return build_focus_blocks(absorb_passive(segs))
 
 
 def append_log(line: str, path: Path = REMINDER_LOG) -> None:
@@ -529,10 +565,11 @@ def auto_remind(at: float, offline: bool = False, db_path: Path = DB_PATH,
     """回归那一刻的一次提醒：有深度工作断点就打印一张卡片并写进日志；没有就彻底静默（什么都不打印）。
     自动模式比手动 now 更严格：只为 ≥10 分钟的深度工作出声，零碎的小事不值得主动打扰。"""
     blocks = load_blocks_before(at, db_path)
-    ev = detect_return_event(blocks, at)
+    profile = load_profile(profile_path, at)
+    ev = detect_return_event(blocks, at, exempt_targets(profile))
     if ev is None:
         return None
-    guard = guard_for(ev, load_profile(profile_path, at), at)
+    guard = guard_for(ev, profile, at)
     result = decide(ev, offline, guard)
     remind = result["action"] == "remind"
     msg = enforce_length(result["message"], MAX_CHARS if remind else 20)

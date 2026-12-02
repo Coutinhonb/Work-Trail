@@ -125,7 +125,7 @@ class GuardTest(unittest.TestCase):
 class FuseTest(unittest.TestCase):
     def test_l4a_after_third_real_interruption(self):
         plan = [(12, CODE)] + [(2, WX), (3, CODE)] * 3 + [(10, CODE)]
-        s = Sim().run(plan)
+        s = Sim(prof=profile({"微信": "中"})).run(plan)
         self.assertEqual([a for a, _ in s.actions], ["L4a"])
         self.assertEqual(s.payloads[0]["level"], 4)
         self.assertEqual(s.payloads[0]["trips"], 3)
@@ -134,7 +134,12 @@ class FuseTest(unittest.TestCase):
     def test_glances_do_not_count(self):
         """每次只瞄 30 秒就回来（自律型）：再多次也不熔断。"""
         plan = [(12, CODE)] + [(0.5, WX), (3, CODE)] * 6
-        self.assertEqual(Sim().run(plan).actions, [])
+        self.assertEqual(Sim(prof=profile({"微信": "中"})).run(plan).actions, [])
+
+    def test_cold_start_chat_does_not_count(self):
+        """冷启动：分不清微信是不是生产工具，高频回消息不熔断；刷视频照样算。"""
+        self.assertEqual(Sim().run([(12, CODE)] + [(2, WX), (3, CODE)] * 3).actions, [])
+        self.assertEqual(Sim().run([(12, CODE)] + [(2, BILI), (3, CODE)] * 3).actions[0][0], "L4a")
 
     def test_exempt_app_does_not_count(self):
         plan = [(12, CODE)] + [(2, WX), (3, CODE)] * 3
@@ -180,10 +185,9 @@ class PruneTest(unittest.TestCase):
     def test_old_records_are_dropped(self):
         s = Sim()
         s.g.fired[(("active", "a", "b"), T0)] = T0
-        s.g.fused[("active", "a", "b")] = T0
         s.g.archived.add((("active", "a", "b"), T0))
         s.g.check(T0 + 2 * 86400, (T0 + 2 * 86400, T0 + 2 * 86400, "active", *CODE))
-        self.assertEqual((s.g.fired, s.g.fused, s.g.archived), ({}, {}, set()))
+        self.assertEqual((s.g.fired, s.g.archived), ({}, set()))
 
 if __name__ == "__main__":
     unittest.main()

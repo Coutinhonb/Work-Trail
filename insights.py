@@ -22,8 +22,9 @@ from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime
 
+from distractions import target as distraction_target
 from title_rules import REDACTED, is_private
-from tracker import DB_PATH, LOCK_NAME, LOCK_PROCESSES, open_db
+from tracker import DB_PATH, LOCK_NAME, LOCK_PROCESSES, PASSIVE_MAX, open_db
 
 INTERRUPT_TOLERANCE = 120.0  # 离开不超过 2 分钟又回来 → 算同一个专注块里的一次打断
 MIN_FOCUS = 60.0             # 净投入 ≥ 1 分钟才算一个有意义的专注块，否则算零碎切换
@@ -81,6 +82,44 @@ class FocusBlock:
         self.interruptions.extend(interruptions)
         self.end = max(self.end, seg.end)
         self.active_sec += seg.duration
+
+
+# ---------------------------------------------------------------------------
+# 「只看不动手」：放手看视频、读文档时键鼠很久没动，被记成了空闲，其实人一直在
+# ---------------------------------------------------------------------------
+def same_thing(a: Segment, b: Segment) -> bool:
+    """空闲前后是不是「同一件事」：同一个窗口；或者命中同一个分心目标
+    （B 站自动连播换了下一集，标题变了，但都是哔哩哔哩）。"""
+    if a.key == b.key:
+        return True
+    t = distraction_target(a.process, a.title)
+    return t is not None and t == distraction_target(b.process, b.title)
+
+
+def absorb_passive(segments: list[Segment], passive_max: float = PASSIVE_MAX) -> list[Segment]:
+    """把「只看不动手」的空闲还给那个窗口，口径和 tracker._just_watching 一致：
+    这一轮离开里只有空闲（没锁屏、没睡眠）、不到 30 分钟、前后是同一件事 → 这段时间算在那个窗口上。
+    只给 L1 找断点、L2–L4 判定用；日报和画像照旧把它记成空闲。不修改传入的片段。"""
+    out: list[Segment] = []
+    i, n = 0, len(segments)
+    while i < n:
+        s = segments[i]
+        if s.state == "active" or not out or out[-1].state != "active":
+            out.append(s)
+            i += 1
+            continue
+        j = i
+        while j < n and segments[j].state != "active":
+            j += 1
+        away = segments[i:j]
+        prev = out[-1]
+        if (j < n and all(x.state == "idle" for x in away)
+                and away[-1].end - away[0].start < passive_max and same_thing(prev, segments[j])):
+            out.extend(Segment(x.start, x.end, "active", prev.process, prev.title) for x in away)
+        else:
+            out.extend(away)
+        i = j
+    return out
 
 
 # ---------------------------------------------------------------------------

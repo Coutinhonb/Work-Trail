@@ -3,15 +3,24 @@ L0–L4 分级提醒：同一套规则，装在不同人的电脑上，靠长期
 
     L0 静默底座   默认状态；冷却期、L4 静音期内也是它。只记录，不出声。
     L1 归来唤醒   离开电脑够久再回来 → 帮你「读档」。（tracker 的回归检测 + assistant.auto_remind）
-    L2 常规防漂   人没走，但从一件 ≥10 分钟的正事里滑出去 15 分钟没回来，且一半以上时间泡在分心目标里
-                  → 温和拉回一次。画像证明对某个软件「免疫力高」（比如用微信干活、聊完马上回来），自动豁免。
+    L2 常规防漂   人没走，但从一件 ≥10 分钟的正事里滑出去 15 分钟没回来，一半以上时间泡在分心目标里，
+                  而且此刻还待在分心目标里（已经自己回到正事的，不再马后炮）→ 温和拉回一次。
+                  画像证明对某个软件「免疫力高」（比如用微信干活、聊完马上回来），自动豁免，
+                  并且算作正事的延续：漂移从离开它那一刻才开始计时。
     L3 心流护卫   画像实锤的「死穴」（免疫力低）+ 高价值时刻（个人黄金时段，或刚累计专注 ≥30 分钟）
                   → 进去满 5 分钟就提醒（短引信）。冷启动期没有画像，L3 自然不会触发。
-    L4 认知熔断   ① 40 分钟内同一件正事被分心目标打断 ≥3 次（每次 ≥1 分钟）→ 发一条「别硬撑」，然后静音 60 分钟；
+    L4 认知熔断   ① 40 分钟内从分心目标回到正事 ≥3 次（每次打断 ≥1 分钟、前后两端都是正事，
+                    回到的可以是同项目的另一个文件），且这 40 分钟里正事累计满 10 分钟
+                    → 刚回来时发一条「别硬撑」，然后静音 60 分钟；
+                    冷启动期（还没有画像）沟通软件不计入：分不清它是不是这个人的生产工具，
+                    不能误伤高频回消息的人；画像出来后，免疫力不是「高」的沟通软件才计入；
                   ② L2/L3 提醒过了，又过 15 分钟还没回去 → **不再发通知**，无声退下：静音 60 分钟，这个断点不再催。
 
 每个断点最多提醒一次（L2、L3 谁先满足谁说）；所有级别共用 tracker.Notifier 的 15 分钟冷却。
 用 .env 里的 WORKTRAIL_LEVELS=1,2,3,4 开关各级（默认全开；写 0 就只记录不提醒）。
+
+「只看不动手」（放手看视频、读文档，没锁屏、不到 30 分钟、前后是同一件事）不算离开，那段时间算回那个窗口
+（insights.absorb_passive，和 L1 的口径一致）；放手期间不出声，人一动鼠标就补算。
 
 功耗：判定全部在 tracker 进程的内存里做（最近 3 小时的片段，不查数据库），只在切换窗口时、
 以及每 60 秒检查一次，每次几毫秒；只有真要出声时才起一个低优先级子进程（assistant.py nudge）。
@@ -28,9 +37,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-from assistant import PROFILE_PATH, append_log, find_return_breakpoint, load_profile
-from distractions import target
-from insights import DEEP_FOCUS, FocusBlock, Segment, build_focus_blocks
+from assistant import PROFILE_PATH, append_log, exempt_targets, find_return_breakpoint, load_profile
+from distractions import COMM_APPS, target
+from insights import DEEP_FOCUS, FocusBlock, Segment, absorb_passive, build_focus_blocks
 from llm import load_env
 
 LEVELS_ENV = "WORKTRAIL_LEVELS"
@@ -47,7 +56,10 @@ L3_FLOW = 30 * 60            # L3：刚累计专注 ≥30 分钟，算高价值�
 L3_GOLDEN_MIN_LEFT = 10      # L3：黄金时段只剩不到 10 分钟就不算了
 L4_WINDOW = 40 * 60          # L4①：看最近 40 分钟
 L4_TRIPS = 3                 # L4①：同一件正事被打断 ≥3 次
-L4_TRIP_MIN = 60.0           # L4①：每次打断 ≥1 分钟才算（瞄一眼马上回来的不算，否则会骚扰最自律的人）
+L4_TRIP_MIN = 60.0           # L4①：每次打断 ≥1 分钟才算（瞄一眼马上回来的不算，否则会骚扰最自律的人）；
+                             #       正事也要连续 ≥1 分钟才算「回来了」（路过的窗口不算）
+COMM_NAMES = frozenset(COMM_APPS.values())   # 沟通软件的显示名（微信、飞书、Slack……）
+L4_FRESH = 3 * 60            # L4①：只在刚回到正事的 3 分钟内判定，回去又专注起来了就别再打扰
 L4_GIVEUP = 15 * 60          # L4②：提醒后又过 15 分钟还没回去
 MUTE = 60 * 60               # L4：静音 60 分钟
 KEEP_STATE = 24 * 3600       # 提醒记录只留一天
@@ -91,7 +103,7 @@ class Guardian:
         self.segs: list[Segment] = []
         self.fired: dict[tuple, float] = {}       # 断点 → L2/L3 提醒的时刻
         self.archived: set[tuple] = set()          # L4② 归档的断点：不再催
-        self.fused: dict[tuple, float] = {}        # L4① 熔断过的任务 → 时刻
+        self.fused_at = float("-inf")              # L4① 上一次熔断的时刻
         self._profile: dict | None = None
         self._profile_at = float("-inf")
 
@@ -141,9 +153,10 @@ class Guardian:
             return None
         self._prune(now)
         cur = Segment(*current)
-        recent = self._since_last_away() + [cur]
+        recent = self._since_last_away(absorb_passive(self.segs + [cur]))
         profile = self.profile(now)
         imm = self.immunity_map(profile)
+        exempt = exempt_targets(profile)
 
         def drifting(s: Segment) -> bool:
             t = s.state == "active" and target(s.process, s.title)
@@ -151,13 +164,18 @@ class Guardian:
 
         cur_target = target(cur.process, cur.title)
         if 4 in self.levels and not cur_target:
-            act = self._fragmentation(recent, cur, now, drifting)
+            if profile is None:
+                def trip(s: Segment) -> bool:
+                    return drifting(s) and target(s.process, s.title) not in COMM_NAMES
+            else:
+                trip = drifting
+            act = self._fragmentation(recent, now, trip)
             if act:
                 return act
 
         blocks = build_focus_blocks(recent)
         blocks.append(FocusBlock("idle", "[现在]", "", now, now, 0.0))   # 让当前窗口也参与「找断点」
-        found = find_return_breakpoint(blocks)
+        found = find_return_breakpoint(blocks, exempt)
         if found is None:
             return None
         anchor = found[0]
@@ -180,8 +198,9 @@ class Guardian:
                 "where": [[name, _mins(sec)] for name, sec in lost.most_common(2)]}
 
         if episode in self.fired:
-            # L4②：提醒过了还是没回去 → 不再发通知，无声退下
-            if 4 in self.levels and share >= DRIFT_SHARE and now - self.fired[episode] >= L4_GIVEUP:
+            # L4②：提醒过了、此刻还泡在分心目标里 → 不再发通知，无声退下
+            if (4 in self.levels and drifting(cur) and share >= DRIFT_SHARE
+                    and now - self.fired[episode] >= L4_GIVEUP):
                 self.notifier.mute(MUTE)
                 self.archived.add(episode)
                 self.log_fn(f"{datetime.fromtimestamp(now):%Y-%m-%d %H:%M} | L4 熔断（无声） | "
@@ -206,8 +225,9 @@ class Guardian:
                            "golden_left_min": golden[1] if golden else None}
                 return self._fire(3, episode, now, payload)
 
-        # L2：温水煮青蛙
-        if 2 in self.levels and share >= DRIFT_SHARE and now - anchor.end >= DRIFT_FUSE:
+        # L2：温水煮青蛙。此刻必须还在分心目标里：被冷却挡住的那次，等冷却结束时人已经自己回到正事了，
+        # 或者已经开始做一件新的正事（还没满 10 分钟、成不了新断点），都不能再催回旧事
+        if 2 in self.levels and drifting(cur) and share >= DRIFT_SHARE and now - anchor.end >= DRIFT_FUSE:
             return self._fire(2, episode, now, {**base, "level": 2})
         return None
 
@@ -217,34 +237,56 @@ class Guardian:
         self.fired[episode] = now
         return f"L{level}"
 
-    def _fragmentation(self, recent: list[Segment], cur: Segment, now: float,
+    def _fragmentation(self, recent: list[Segment], now: float,
                        drifting: Callable[[Segment], bool]) -> str | None:
-        """L4①：刚回到正事 K。看最近 40 分钟里，K 被分心目标打断（每次 ≥1 分钟）又回来了几次。"""
-        key = cur.key
-        if now - self.fused.get(key, float("-inf")) < MUTE:
+        """L4①：刚回到正事。看最近 40 分钟里，从分心目标回到正事（任意正事，同项目换个文件也算）几次。
+        把片段折成「正事段 / 打断段」交替：正事段 = 连续的非分心窗口，且 ≥1 分钟（路过的窗口并进打断段）；
+        一次打断要算数：前后两端都是正事段、回来的那一刻在 40 分钟内、里面泡在未豁免分心目标里 ≥1 分钟且占一半以上
+        （「查 2 分钟文档 → 回 1.5 分钟微信 → 回代码」：文档本身就是正事段，那 1.5 分钟微信单独算一次打断）。"""
+        if now - self.fused_at < MUTE:
             return None
-        if sum(s.duration for s in recent if s.key == key and s.end >= now - 90 * 60) < DEEP_FOCUS:
-            return None
-        idx = [i for i, s in enumerate(recent) if s.key == key]
-        if len(idx) < L4_TRIPS + 1 or idx[-1] != len(recent) - 1:
+        runs: list[list] = []          # [是正事, 起, 止, 分心秒数, 去了哪些目标]
+        for s in recent:
+            work = s.state == "active" and not target(s.process, s.title)
+            d = s.duration if drifting(s) else 0.0
+            if runs and runs[-1][0] == work:
+                runs[-1][2] = s.end
+                runs[-1][3] += d
+            else:
+                runs.append([work, s.start, s.end, d, set()])
+            if d:
+                runs[-1][4].add(target(s.process, s.title))
+        folded: list[list] = []
+        for r in runs:
+            if r[0] and r[2] - r[1] < L4_TRIP_MIN:
+                r = [False, r[1], r[2], 0.0, set()]     # 不满 1 分钟的正事段：只是路过
+            if folded and folded[-1][0] == r[0]:
+                folded[-1][2] = r[2]
+                folded[-1][3] += r[3]
+                folded[-1][4] |= r[4]
+            else:
+                folded.append(r)
+        if not folded or not folded[-1][0] or now - folded[-1][1] > L4_FRESH:
+            return None                                # 不是「刚回到正事」
+        lo = now - L4_WINDOW
+        work_sec = sum(max(0.0, r[2] - max(r[1], lo)) for r in folded if r[0])
+        if work_sec < DEEP_FOCUS:
             return None
         trips, lost, last_counted = 0, Counter(), False
-        for a, b in zip(idx, idx[1:]):
-            mid = recent[a + 1:b]
-            last_counted = False
-            if not mid or recent[b].start < now - L4_WINDOW:
+        for k in range(1, len(folded) - 1):
+            gap = folded[k]
+            if gap[0]:
                 continue
-            d = sum(s.duration for s in mid if drifting(s))
-            if d >= L4_TRIP_MIN and d >= 0.5 * sum(s.duration for s in mid):
+            counted = (folded[k + 1][1] >= lo and gap[3] >= L4_TRIP_MIN
+                       and gap[3] >= 0.5 * (gap[2] - gap[1]))
+            if counted:
                 trips += 1
-                last_counted = True
-                for s in mid:
-                    if drifting(s):
-                        lost[target(s.process, s.title)] += 1
-        # 只在「刚从第 N 次打断里回来」的那一刻判定（最后一次往返本身要算数）
+                lost.update(gap[4])
+            last_counted = counted                     # 循环结束时 = 紧挨着「现在」的那次打断
         if trips < L4_TRIPS or not last_counted:
             return None
-        self.fused[key] = now
+        self.fused_at = now
+        cur = recent[-1]
         payload = {"level": 4, "task": cur.title, "process": cur.process, "trips": trips,
                    "where": [[name, n] for name, n in lost.most_common(2)]}
         spoke = self.notifier.spawn(lambda: self.spawn_nudge(payload))
@@ -258,15 +300,16 @@ class Guardian:
         """「提醒过 / 归档 / 熔断过」的记录只留一天：断点 90 分钟就过期了，留着只会让长期不关机的进程越来越占内存。"""
         old = now - KEEP_STATE
         self.fired = {k: t for k, t in self.fired.items() if t >= old}
-        self.fused = {k: t for k, t in self.fused.items() if t >= old}
         self.archived = {ep for ep in self.archived if ep[1] >= old}
 
-    def _since_last_away(self) -> list[Segment]:
-        """只看最近一次离开电脑之后的片段：离开再回来是 L1 的事，L2–L4 只管「人在电脑前」。"""
-        for i in range(len(self.segs) - 1, -1, -1):
-            if self.segs[i].state != "active":
-                return self.segs[i + 1:]
-        return list(self.segs)
+    @staticmethod
+    def _since_last_away(segs: list[Segment]) -> list[Segment]:
+        """只看最近一次离开电脑之后的片段：离开再回来是 L1 的事，L2–L4 只管「人在电脑前」。
+        传进来的片段已经过 absorb_passive：只看不动手的空闲已经算回窗口，不再被当成离开。"""
+        for i in range(len(segs) - 1, -1, -1):
+            if segs[i].state != "active":
+                return segs[i + 1:]
+        return list(segs)
 
 
 def spawn_nudge_process(payload: dict):

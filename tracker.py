@@ -34,6 +34,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
+from distractions import target as distraction_target
 from title_rules import REDACTED, clean_title, is_private
 
 DB_PATH = Path(__file__).resolve().with_name("timeline.db")
@@ -430,6 +431,13 @@ class Tracker:
                 self.away_from_key = self.last_active_key
             away_start = self.away_since if self.away_since is not None else self.last_seen
             self._close(self.last_seen)
+            if self.guardian is not None:
+                # 睡眠这段数据库里没有记录。醒来时如果没经过锁屏（没设密码），分级提醒会以为人一直在，
+                # 把睡前的事和睡眠时长一起算成「漂移」。补一段离开给它，只喂判定器，不写库。
+                try:
+                    self.guardian.closed(self.last_seen, now, "no_window", "[睡眠]", "")
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[警告] 分级提醒出错，已跳过：{exc!r}", file=sys.stderr, flush=True)
             self.pending = None
             self.away_since = away_start
             self.away_locked = True                         # 睡过觉：人确实走了
@@ -483,11 +491,17 @@ class Tracker:
 
     def _just_watching(self, back_at: float) -> bool:
         """「只看不动手」不算离开：读长文档、看教程时手很久没碰键鼠，看起来像离开了，其实人一直在。
-        判定：这一轮「离开」期间没锁屏、没睡眠，回来的还是离开前那个窗口，并且不到 30 分钟。
-        超过 30 分钟（吃完饭回来、屏幕停在原处）照常算回归。"""
-        return (not self.away_locked and self.pending is not None
-                and self.pending.key == self.away_from_key
-                and back_at - self.away_since < PASSIVE_MAX)
+        判定：这一轮「离开」期间没锁屏、没睡眠，回来的还是离开前那件事，并且不到 30 分钟。
+        「同一件事」= 同一个窗口，或同一个分心目标（B 站自动连播换了下一集，标题变了也算），
+        和 insights.absorb_passive 的口径一致。超过 30 分钟（吃完饭回来、屏幕停在原处）照常算回归。"""
+        if self.away_locked or self.pending is None or self.away_from_key is None:
+            return False
+        if back_at - self.away_since >= PASSIVE_MAX:
+            return False
+        if self.pending.key == self.away_from_key:
+            return True
+        was = distraction_target(self.away_from_key[1], self.away_from_key[2])
+        return was is not None and was == distraction_target(self.pending.process_name, self.pending.title_key)
 
     def _fire_return(self, at: float) -> None:
         """回归事件：离开（空闲/锁屏/睡眠）够久后，第一次确认回到了活跃窗口。
