@@ -49,7 +49,8 @@ IDLE_THRESHOLD = 300.0   # 键鼠无操作超过多少秒视为「空闲/走神�
 SUSPEND_GAP = 10.0       # 两次轮询间隔超过该值，视为电脑睡眠过，切断当前片段
 MAINTENANCE_INTERVAL = 3600.0  # 每小时检查一次长期画像是否需要重建（只看文件时间戳，几乎零开销）
 RETURN_MIN_AWAY = 300.0   # 空闲/锁屏段至少 5 分钟（加上 5 分钟的空闲判定 ≈ 离开 10 分钟）才算「回归」
-RETURN_COOLDOWN = 900.0   # 两次自动提醒至少间隔 15 分钟，免得反复打扰
+RETURN_COOLDOWN = 900.0   # 两次提醒（所有级别共用）至少间隔 15 分钟，免得反复打扰
+GUARD_INTERVAL = 60.0     # L2–L4 分级提醒每 60 秒检查一次（切换窗口时也会检查），见 levels.py
 # 锁屏/登录界面的进程。锁屏时前台窗口是它们，必须记成「离开」，否则解锁回来会被当成
 # 「从锁屏窗口切到 VS Code」这种普通切换，回归提醒永远不会触发（2026-12-03 真实数据发现）。
 LOCK_PROCESSES = {"lockapp.exe", "logonui.exe"}
@@ -316,10 +317,14 @@ class Tracker:
                  idle_threshold: float, verbose: bool,
                  snapshot_fn: Callable[[float], Snapshot] = None,
                  clock: Callable[[], float] = time.time,
-                 on_return: Callable[[float], None] | None = None):
+                 on_return: Callable[[float], None] | None = None,
+                 guardian=None):
         """snapshot_fn / clock 可替换，测试时用假数据和假时钟驱动。
-        on_return(回归时刻)：离开够久后回到电脑前的那一刻调用（见 _fire_return）。"""
+        on_return(回归时刻)：离开够久后回到电脑前的那一刻调用（见 _fire_return）。
+        guardian：L2–L4 分级提醒的判定器（levels.Guardian），每关闭一段喂给它，每分钟/每次切换问它一次。"""
         self.on_return = on_return
+        self.guardian = guardian
+        self._last_guard = float("-inf")
         self.conn = conn
         self.interval = interval
         self.idle_threshold = idle_threshold
@@ -367,10 +372,32 @@ class Tracker:
         if self.verbose:
             print(f"  [{end - self.current_start:6.1f}s] {self.current.process_name} | "
                   f"{self.current.title_key}", flush=True)
+        if self.guardian is not None:
+            try:
+                self.guardian.closed(self.current_start, end, self.current.state,
+                                     self.current.process_name, self.current.title_key)
+            except Exception as exc:  # noqa: BLE001  分级提醒出任何错都不影响记录
+                print(f"[警告] 分级提醒出错，已跳过：{exc!r}", file=sys.stderr, flush=True)
         self.current = self.current_row = None
 
     # -- 每次轮询 -----------------------------------------------------------
     def tick(self) -> None:
+        row = self.current_row
+        self._tick()
+        if self.guardian is None or self.current is None:
+            return
+        # 切换了窗口，或距上次检查满 60 秒：问一次分级提醒（内存计算，几毫秒）
+        now = self.clock()
+        if self.current_row == row and now - self._last_guard < GUARD_INTERVAL:
+            return
+        self._last_guard = now
+        c = self.current
+        try:
+            self.guardian.check(now, (self.current_start, now, c.state, c.process_name, c.title_key))
+        except Exception as exc:  # noqa: BLE001
+            print(f"[警告] 分级提醒出错，已跳过：{exc!r}", file=sys.stderr, flush=True)
+
+    def _tick(self) -> None:
         now = self.clock()
         snap = self.snapshot_fn(self.idle_threshold)
 
@@ -536,27 +563,64 @@ def spawn_assistant(at: float):
                             cwd=str(Path(__file__).parent), creationflags=flags)
 
 
+class Notifier:
+    """所有级别（L1 回归、L2–L4 分级提醒）共用的「打扰额度」：
+    - 同一时间只有一个助理子进程在说话；
+    - 两次真正出声之间至少隔 cooldown（15 分钟）。冷却只从「真的出声了」的那次算起：
+      子进程退出码为 0 才算（见 assistant.EXIT_SPOKE），判断完没出声、或崩溃了，都不占额度；
+    - L4 熔断可以让它整体静音一段时间（mute）。
+    读退出码用非阻塞的 poll()，绝不等待子进程，主循环不会被卡住。"""
+
+    def __init__(self, cooldown: float = RETURN_COOLDOWN,
+                 clock: Callable[[], float] = time.monotonic):
+        self.cooldown, self.clock = cooldown, clock
+        self.child = None
+        self.child_at: float | None = None
+        self.spoke_at: float | None = None
+        self.mute_until = 0.0
+
+    def _reap(self) -> bool:
+        """上一个子进程还在跑 → True。跑完了就记下它有没有出声。"""
+        if self.child is None:
+            return False
+        code = getattr(self.child, "poll", lambda: 0)()
+        if code is None:
+            return True
+        if code == 0:
+            self.spoke_at = self.child_at
+        self.child = None
+        return False
+
+    def blocked(self) -> bool:
+        """现在不能出声：有助理在说话、在冷却期内、或被 L4 静音了。"""
+        if self._reap():
+            return True
+        now = self.clock()
+        if now < self.mute_until:
+            return True
+        return self.spoke_at is not None and now - self.spoke_at < self.cooldown
+
+    def spawn(self, start: Callable[[], object]) -> bool:
+        """额度允许就起一个子进程（start() 必须立刻返回），返回是否起了。"""
+        if self.blocked():
+            return False
+        self.child_at = self.clock()
+        self.child = start()
+        return True
+
+    def mute(self, seconds: float) -> None:
+        self.mute_until = max(self.mute_until, self.clock() + seconds)
+
+
 def make_return_hook(spawn: Callable[[float], object] = spawn_assistant,
                      cooldown: float = RETURN_COOLDOWN,
-                     clock: Callable[[], float] = time.monotonic) -> Callable[[float], None]:
-    """回归事件 → 后台起助理。冷却期内、或上一个助理还没说完，就不再起新的。
-    冷却只从「真的出声了」的那一次算起：子进程退出码为 0 才算（见 assistant.EXIT_SPOKE），
-    判断完全没出声的那次不占额度。读退出码用非阻塞的 poll()，绝不等待子进程，主循环不会被卡住。"""
-    state = {"child": None, "child_at": None, "spoke_at": None}
+                     clock: Callable[[], float] = time.monotonic,
+                     notifier: Notifier | None = None) -> Callable[[float], None]:
+    """L1 回归事件 → 后台起助理。冷却、静音、「上一个还没说完」都由 Notifier 统一管。"""
+    notifier = notifier or Notifier(cooldown, clock)
 
     def on_return(at: float) -> None:
-        child = state["child"]
-        if child is not None:
-            code = getattr(child, "poll", lambda: 0)()
-            if code is None:
-                return                                 # 上一个助理还没说完
-            if code == 0:
-                state["spoke_at"] = state["child_at"]
-            state["child"] = None
-        if state["spoke_at"] is not None and clock() - state["spoke_at"] < cooldown:
-            return
-        state["child_at"] = clock()
-        state["child"] = spawn(at)
+        notifier.spawn(lambda: spawn(at))
     return on_return
 
 
@@ -566,11 +630,15 @@ def cmd_run(args) -> None:
         return
     enable_power_saving()
     conn = open_db()
+    import levels as lv            # 函数内导入：levels 经 assistant 间接导入了本模块
+    levels = frozenset() if args.no_assistant else lv.enabled_levels()
+    notifier = Notifier()          # 所有级别共用一份冷却/静音
     tracker = Tracker(conn, args.interval, args.idle, args.verbose,
-                      on_return=None if args.no_assistant else make_return_hook())
+                      on_return=make_return_hook(notifier=notifier) if 1 in levels else None,
+                      guardian=lv.make_guardian(levels, notifier))
     print(f"开始记录（会话 #{tracker.session_id}），数据库：{DB_PATH.name}"
-          + (f"，{args.duration:g} 秒后自动停止" if args.duration else "，Ctrl+C 停止"),
-          flush=True)
+          + (f"，{args.duration:g} 秒后自动停止" if args.duration else "，Ctrl+C 停止")
+          + f"。提醒级别：{lv.describe_levels(levels)}", flush=True)
     cpu0, wall0 = time.process_time(), time.monotonic()
     try:
         tracker.run(args.duration, None if args.no_habits else make_habits_maintenance())
@@ -681,7 +749,8 @@ def main() -> None:
     p_run.add_argument("--idle", type=float, default=IDLE_THRESHOLD, help="空闲判定阈值（秒）")
     p_run.add_argument("-v", "--verbose", action="store_true", help="每次切换窗口时打印")
     p_run.add_argument("--no-habits", action="store_true", help="不自动维护长期画像")
-    p_run.add_argument("--no-assistant", action="store_true", help="回到电脑前时不自动提醒")
+    p_run.add_argument("--no-assistant", action="store_true",
+                       help="关闭所有自动提醒（L1–L4），只记录；按级别开关用 .env 的 WORKTRAIL_LEVELS")
     p_run.set_defaults(func=cmd_run)
 
     p_inst = sub.add_parser("install", help="开机自启（静默，无窗口）")

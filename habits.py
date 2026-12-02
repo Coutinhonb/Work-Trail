@@ -41,7 +41,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from assistant import enforce_length
-from canvas import COMM_APPS, DayReport, analyze, app_name, classify
+from canvas import DayReport, analyze, app_name, classify
+from distractions import target as distraction_target
 from insights import DEEP_FOCUS, FocusBlock, Segment, build_focus_blocks, rows_to_segments
 from llm import LLMUnavailable, chat_json, load_env
 from tracker import DB_PATH, open_db
@@ -64,7 +65,6 @@ REBUILD_READY_DAYS = 7      # 画像就绪后多久重建一次
 REBUILD_COLLECTING_DAYS = 1 # 采集中每天检查一次，凑够天数就尽快出画像
 SUMMARY_MAX_CHARS = 60
 
-COMM_NAMES = set(COMM_APPS.values())
 # 编辑器标题格式：VS Code 系「文件 - 项目 - 软件」；JetBrains 系「项目 – 文件」
 VSCODE_LIKE = {"code", "code - insiders", "cursor", "windsurf", "trae", "vscodium"}
 JETBRAINS = {"pycharm64", "idea64", "webstorm64", "goland64", "clion64", "rider64",
@@ -194,26 +194,39 @@ def golden_text(g: dict | None) -> str:
 def interrupters(valid: list[DayData]) -> list[dict]:
     """每个打扰源：平均每天打断几次；以及「从投入 ≥10 分钟的任务里被它拉走」后，
     这件事当天再也没回来（成了遗留断点）的比例 —— 闭环失败率。"""
+    """2026-12-03 起：打扰源不只是沟通软件，也包括视频/社交网站（distractions.target，
+    比如 Edge 里的「哔哩哔哩」单独算，不会和在 Edge 里干的正事混在一起）；
+    并且每个目标都算免疫力，不再只算前 3 名（分级提醒 L2 的豁免、L3 的「死穴」都要查它）。"""
     counts: Counter = Counter()
     exits: Counter = Counter()
     fails: Counter = Counter()
     for d in valid:
         r = d.report
-        for c in r.interrupter_by_period.values():
-            counts.update(c)
         by_key = {t.key: t for t in r.tasks}
-        for b, nxt in zip(d.blocks, d.blocks[1:]):
-            if b.state != "active" or nxt.state != "active":
+        blocks = d.blocks
+        for i, b in enumerate(blocks):
+            if b.state != "active" or distraction_target(b.process, b.title):
                 continue
-            key, _, is_comm = classify(b)
-            if is_comm or by_key[key].active_sec < DEEP_FOCUS or not classify(nxt)[2]:
+            # 打断次数：正事块里的短打断 + 正事块之后紧跟着去的分心目标（之后还有事，说明是中途被拉走）
+            for s in b.interruptions:
+                t = s.state == "active" and distraction_target(s.process, s.title)
+                if t:
+                    counts[t] += 1
+            nxt = blocks[i + 1] if i + 1 < len(blocks) else None
+            t = nxt is not None and nxt.state == "active" and distraction_target(nxt.process, nxt.title)
+            if not t:
                 continue
-            exits[app_name(nxt.process)] += 1
-        for lo in r.leftovers:
-            if lo.cut_by in COMM_NAMES:
-                fails[lo.cut_by] += 1
+            if i + 2 < len(blocks):
+                counts[t] += 1
+            # 闭环：从投入 ≥10 分钟的正事里被它拉走，这件事当天还回没回来
+            key = classify(b)[0]
+            if by_key[key].active_sec < DEEP_FOCUS:
+                continue
+            exits[t] += 1
+            if not any(classify(x)[0] == key for x in blocks[i + 2:] if x.state == "active"):
+                fails[t] += 1
     result = []
-    for src, n in counts.most_common(3):
+    for src, n in counts.most_common():
         rate = fails[src] / exits[src] if exits[src] >= MIN_EXITS else None
         result.append({"app": src, "per_day": round(n / len(valid), 1), "exits": exits[src],
                        "fail_rate": None if rate is None else round(rate, 2),
@@ -237,7 +250,7 @@ def interrupters_text(items: list[dict]) -> str:
                  f"（免疫力{top['immunity']}）")
     text += "。"
     if len(items) > 1:
-        text += "其次是" + "、".join(f"{x['app']}（每天 {x['per_day']:g} 次）" for x in items[1:]) + "。"
+        text += "其次是" + "、".join(f"{x['app']}（每天 {x['per_day']:g} 次）" for x in items[1:3]) + "。"
     return text
 
 

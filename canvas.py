@@ -27,15 +27,13 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
 from assistant import enforce_length, friendly_app, main_title
+from distractions import COMM_APPS
 from insights import (DEEP_FOCUS, MIN_FOCUS, FocusBlock, Segment, build_focus_blocks,
                       fmt_dur, fmt_time, load_segments)
 from llm import LLMUnavailable, chat_json, load_env
 from tracker import DB_PATH, open_db
 
-# 沟通/会议类软件：同一个软件里的所有聊天窗口归为一个「沟通」任务，也是主要的打断来源
-COMM_APPS = {"weixin": "微信", "wechat": "微信", "qq": "QQ", "wxwork": "企业微信",
-             "dingtalk": "钉钉", "feishu": "飞书", "lark": "飞书", "teams": "Teams",
-             "ms-teams": "Teams", "slack": "Slack", "wemeetapp": "腾讯会议", "zoom": "Zoom"}
+# 沟通/会议类软件：同一个软件里的所有聊天窗口归为一个「沟通」任务，也是主要的打断来源（名单在 distractions.py）
 VIBE_MAX_CHARS = 60
 
 

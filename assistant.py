@@ -45,6 +45,7 @@ from datetime import datetime
 from pathlib import Path
 
 from insights import (DEEP_FOCUS, FocusBlock, Segment, build_focus_blocks, load_segments)
+from distractions import target as distraction_target
 from llm import LLMUnavailable, chat_json, load_env
 from tracker import DB_PATH, open_db
 
@@ -54,10 +55,8 @@ PROFILE_PATH = Path(__file__).resolve().with_name("profile.json")
 PROFILE_MAX_AGE_DAYS = 30      # 画像超过 30 天没更新（tracker 很久没跑）就不再信它
 GOLDEN_MIN_LEFT = 10           # 黄金时段只剩不到 10 分钟，就不值得「护卫」了
 BREAKPOINT_MAX_AGE = 90 * 60   # 断点必须在「离开」前 90 分钟内还在做；更早的事不再硬拽回去
-# 这些窗口再久也不算「值得找回的工作」：回来提醒「接着聊微信」「接着刷视频」就翻车了。
-# 沟通软件见 canvas.COMM_APPS；视频/社交网站靠浏览器标题里的关键词识别（只认很明确的站点，普通网页不排除）。
-DISTRACTION_KEYWORDS = ("哔哩哔哩", "bilibili", "抖音", "douyin", "快手", "微博", "weibo", "小红书",
-                        "youtube", "爱奇艺", "优酷", "腾讯视频", "芒果tv", "斗鱼", "虎牙", "直播间")
+# 沟通软件、视频/社交网站（名单见 distractions.py）再久也不算「值得找回的工作」：
+# 回来提醒「接着聊微信」「接着刷视频」就翻车了。普通网页不排除。
 EXIT_SPOKE, EXIT_SILENT = 0, 10   # auto 子进程的退出码：tracker 据此判断这次算不算一次打扰（冷却）
 
 # 标题里只有这些泛泛的词时，几乎猜不出在干什么（本地兜底判断用）
@@ -79,11 +78,7 @@ class ReturnEvent:
 
 def is_distraction(b: FocusBlock) -> bool:
     """沟通软件、视频/社交网站：不能当成「值得找回的断点」。"""
-    from canvas import COMM_APPS        # 函数内导入：canvas 在顶部导入了本模块
-    if Path(b.process).stem.lower() in COMM_APPS:
-        return True
-    title = b.title.lower()
-    return any(k in title for k in DISTRACTION_KEYWORDS)
+    return distraction_target(b.process, b.title) is not None
 
 
 def left_at(blocks: list[FocusBlock]) -> float:
@@ -505,6 +500,88 @@ def auto_remind(at: float, offline: bool = False, db_path: Path = DB_PATH,
     return msg
 
 
+# ---------------------------------------------------------------------------
+# L2–L4 分级提醒（levels.py 判定，这里只负责「说成一句话 + 发通知 + 写日志」）
+# ---------------------------------------------------------------------------
+NUDGE_TITLES = {2: "Work Trail · 防漂提醒", 3: "Work Trail · 心流护卫", 4: "Work Trail · 专注熔断"}
+
+NUDGE_PROMPT = f"""你是一个极度克制的工作助理，住在用户的电脑里。用户没有离开电脑，但注意力从一件正事上滑走了。
+你会收到 JSON：正事（软件 + 窗口标题 + 累计投入分钟）、已经滑走多少分钟、这段时间主要花在哪些软件/网站上，
+以及提醒级别：
+- 级别 2（防漂）：温和地拉一下。语气是「如果杂事处理完了，可以切回来收个尾」，承认他可能在处理正经事。
+- 级别 3（护卫）：此刻很值钱（黄金时段，或刚专注了很久），而他正待在一个自己平时很难抽身的软件/网站里。
+  用半句话点出理由（黄金时段还剩多少分钟 / 刚专注了多久 / 这个软件他平时进去不容易回来），另外半句是回到正事的具体动作。
+
+规则：只写一句话，35 个字左右，绝对不能超过 {MAX_CHARS} 个字符；可以把 Code.exe 说成 VS Code、msedge 说成 Edge；
+正事用标题里最具体的部分（文件名、文档名）；像靠谱的搭档在帮他挡事，不说教、不恐吓、不用感叹号、不说「又」「总是」，
+不寒暄，不用表情符号，不要写成需要用户回复的问句。
+只输出一个 json 对象：{{"message": "……"}}"""
+
+
+def nudge_offline(p: dict) -> str:
+    task = main_title(p.get("task") or "") or friendly_app(p.get("process") or "")
+    if len(task) > 16:
+        task = task[:15] + "…"
+    where = "、".join(name for name, _ in p.get("where") or []) or "别处"
+    level = p.get("level")
+    if level == 4:
+        return (f"过去40分钟「{task}」被{where}打断了{p.get('trips', 3)}次。"
+                f"别硬撑着来回切了，先把消息集中回完或歇会儿，我静音1小时。")
+    if level == 3:
+        why = (f"黄金时段还剩{p['golden_left_min']}分钟" if p.get("golden")
+               else f"刚专注了{p.get('task_min')}分钟")
+        return f"{why}，{p.get('target')}平时进去不容易回来，速战速决，接着做「{task}」。"
+    return f"离开「{task}」{p.get('drift_min')}分钟了，杂事处理完的话，切回来收个尾。"
+
+
+def nudge_message(p: dict, offline: bool = False) -> tuple[str, str]:
+    """返回（提醒文字, 来源）。L4 用固定文案；L2/L3 先请 DeepSeek 措辞，失败退回本地模板。"""
+    if p.get("level") == 4 or offline:
+        return nudge_offline(p), "本地规则"
+    ctx = {"提醒级别": p.get("level"),
+           "正事": {"软件": p.get("process"), "窗口标题": p.get("task"), "累计投入_分钟": p.get("task_min")},
+           "已经滑走_分钟": p.get("drift_min"),
+           "这段时间主要在": [{"去处": n, "分钟": m} for n, m in p.get("where") or []]}
+    if p.get("level") == 3:
+        ctx["护卫理由"] = {"当前所在": p.get("target"), "已停留_分钟": p.get("stay_min"),
+                       "被它拉走后当天没回来的比例": p.get("fail_rate"),
+                       "黄金时段": p.get("golden"), "黄金时段还剩_分钟": p.get("golden_left_min")}
+    try:
+        data = chat_json(NUDGE_PROMPT, "上下文（JSON）：\n" + json.dumps(ctx, ensure_ascii=False, indent=2),
+                         max_tokens=150)
+        msg = data.get("message")
+        if not isinstance(msg, str) or not msg.strip():
+            raise LLMUnavailable(f"模型输出字段不符合约定：{data}")
+        return enforce_length(msg, MAX_CHARS), data.get("_model", "deepseek")
+    except LLMUnavailable as exc:
+        print(f"  （大模型不可用：{exc} → 使用本地规则）")
+        return nudge_offline(p), "本地规则"
+
+
+def nudge(p: dict, offline: bool = False, notify: bool = True, log_path: Path = REMINDER_LOG,
+          at: float | None = None) -> str:
+    level = p.get("level")
+    msg, source = nudge_message(p, offline)
+    title = NUDGE_TITLES.get(level, "Work Trail")
+    print(f"\n┌{'─' * 56}┐\n  {msg}\n└{'─' * 56}┘\n  {title}，来源：{source}")
+    append_log(f"{datetime.fromtimestamp(at or time.time()):%Y-%m-%d %H:%M} | L{level} · {source} | {msg}",
+               log_path)
+    if notify:
+        notify_toast(title, msg)
+    return msg
+
+
+def demo_nudge(level: int) -> dict:
+    """演示用（虚构数据）。"""
+    base = {"task": "insights.py - demo-proj - Visual Studio Code", "process": "Code.exe", "task_min": 42}
+    if level == 2:
+        return {**base, "level": 2, "drift_min": 16, "where": [["微信", 11], ["哔哩哔哩", 3]]}
+    if level == 3:
+        return {**base, "level": 3, "drift_min": 6, "where": [["哔哩哔哩", 6]], "target": "哔哩哔哩",
+                "stay_min": 5, "fail_rate": 0.5, "golden": "09:30-11:30", "golden_left_min": 40}
+    return {**base, "level": 4, "trips": 4, "where": [["微信", 3], ["哔哩哔哩", 1]]}
+
+
 def show_last(n: int, path: Path = REMINDER_LOG) -> None:
     if not path.exists():
         print("还没有自动提醒记录。tracker 运行时，你离开电脑 10 分钟以上再回来，就会出现在这里。")
@@ -591,6 +668,10 @@ def main() -> None:
     p_auto.add_argument("--at", type=float, required=True, help="回归时刻（Unix 秒）")
     p_auto.add_argument("--offline", action="store_true", help="不调大模型，用本地规则")
     p_auto.add_argument("--no-notify", action="store_true", help="不发系统通知，只打印和写日志")
+    p_nudge = sub.add_parser("nudge", help="（tracker 自动调用）L2–L4 分级提醒；--demo 2/3/4 用虚构数据演示")
+    p_nudge.add_argument("--demo", type=int, choices=[2, 3, 4], help="用虚构数据演示某一级")
+    p_nudge.add_argument("--offline", action="store_true", help="不调大模型，用本地模板")
+    p_nudge.add_argument("--no-notify", action="store_true", help="不发系统通知，只打印和写日志")
     p_toast = sub.add_parser("toast-test", help="发一条测试通知，确认系统通知能正常显示")
     p_last = sub.add_parser("last", help="看最近几条自动提醒")
     p_last.add_argument("-n", type=int, default=5)
@@ -604,6 +685,21 @@ def main() -> None:
         print("已发送，请看屏幕右下角。" if ok else
               "发送失败：可能 PowerShell 被禁用，或系统通知被关闭（设置 → 系统 → 通知）。")
         return
+    if args.cmd == "nudge":
+        if args.demo:
+            print(f"===== 演示 L{args.demo}（虚构数据，不写日志）=====")
+            msg, source = nudge_message(demo_nudge(args.demo), args.offline)
+            print(f"  {NUDGE_TITLES[args.demo]}：{msg}")
+            print(f"  来源：{source}，{len(msg)} 字")
+            if not args.no_notify:
+                notify_toast(NUDGE_TITLES[args.demo], msg)
+            return
+        try:
+            payload = json.loads(os.environ.get("WT_NUDGE", ""))
+        except ValueError:
+            sys.exit(EXIT_SILENT)
+        nudge(payload, args.offline, notify=not args.no_notify)
+        sys.exit(EXIT_SPOKE)
     if args.cmd == "auto":
         spoke = DB_PATH.exists() and auto_remind(args.at, args.offline, notify=not args.no_notify)
         # 退出码告诉 tracker 这次有没有真的出声：没出声不占冷却额度（tracker 用非阻塞的 poll() 读）

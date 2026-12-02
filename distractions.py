@@ -1,0 +1,49 @@
+"""
+分心目标识别：一个窗口是不是「沟通软件」或「视频/社交网站」，是的话叫什么名字。
+
+画像（habits.py）按这个名字统计每个目标的「免疫力」，助理（assistant.py）据此排除断点，
+分级提醒（levels.py）据此判断有没有在原地漂移。三处共用这一份名单，零依赖、纯函数。
+
+注意：这里只列「很明确」的目标。普通网页一律不算分心 —— 很多人的主要工作就在浏览器里。
+沟通软件也不一定是分心：画像会算出每个人对它的免疫力，免疫力「高」的会被自动豁免
+（例如用微信对齐需求的产品经理，聊完马上就回去了）。
+"""
+
+from __future__ import annotations
+
+# 沟通/会议类软件（按进程名，不含 .exe，小写）→ 显示名
+COMM_APPS = {"weixin": "微信", "wechat": "微信", "qq": "QQ", "wxwork": "企业微信",
+             "dingtalk": "钉钉", "feishu": "飞书", "lark": "飞书", "teams": "Teams",
+             "ms-teams": "Teams", "slack": "Slack", "wemeetapp": "腾讯会议", "zoom": "Zoom",
+             "telegram": "Telegram", "discord": "Discord"}
+
+# 视频/社交网站（按浏览器窗口标题里的关键词，小写匹配）→ 显示名
+SITES = {
+    "哔哩哔哩": ("哔哩哔哩", "bilibili"),
+    "抖音": ("抖音", "douyin"),
+    "快手": ("快手", "kuaishou"),
+    "微博": ("微博", "weibo"),
+    "小红书": ("小红书", "xiaohongshu"),
+    "YouTube": ("youtube",),
+    "爱奇艺": ("爱奇艺", "iqiyi"),
+    "优酷": ("优酷", "youku"),
+    "腾讯视频": ("腾讯视频",),
+    "芒果TV": ("芒果tv",),
+    "斗鱼": ("斗鱼",),
+    "虎牙": ("虎牙",),
+    "Twitter/X": ("/ x", "twitter"),
+    "Reddit": ("reddit",),
+    "Netflix": ("netflix",),
+}
+
+
+def target(process: str, title: str) -> str | None:
+    """窗口 → 分心目标的显示名（「微信」「哔哩哔哩」）；不是分心目标返回 None。"""
+    stem = process.rsplit(".", 1)[0].lower()
+    if stem in COMM_APPS:
+        return COMM_APPS[stem]
+    low = (title or "").lower()
+    for name, keywords in SITES.items():
+        if any(k in low for k in keywords):
+            return name
+    return None
