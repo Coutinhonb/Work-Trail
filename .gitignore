@@ -32,6 +32,10 @@ settings.local.json
 *.log
 # 后台记录器的进程号文件（tracker.py start/stop/status 用）
 tracker.pid
+# 提醒档案与反馈（含窗口标题）、工作台的本机令牌和端口
+*.jsonl
+ui.token
+ui.json
 logs/
 exports/
 *.csv

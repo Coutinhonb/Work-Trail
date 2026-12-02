@@ -626,11 +626,13 @@ class Notifier:
     def __init__(self, cooldown: float = RETURN_COOLDOWN,
                  clock: Callable[[], float] = time.monotonic,
                  quiet_fn: Callable[[], str | None] | None = None,
-                 log_fn: Callable[[str], None] | None = None):
+                 log_fn: Callable[[str], None] | None = None,
+                 event_fn: Callable[[dict], object] | None = None):
         """quiet_fn：防社死护栏（quiet.quiet_reason），返回「现在不适合出声」的原因。
         被它拦下的那次不占冷却、也不算「已提醒过」：开完会、退出全屏后，该提醒的还会提醒。"""
         self.cooldown, self.clock = cooldown, clock
-        self.quiet_fn, self.log_fn = quiet_fn, log_fn
+        self.quiet_fn, self.log_fn, self.event_fn = quiet_fn, log_fn, event_fn   # event_fn：提醒档案（工作台用）
+        self._info: dict | None = None             # 正要发的这条提醒是什么（被防社死拦下时记进档案）
         self.child = None
         self.child_at: float | None = None
         self.spoke_at: float | None = None
@@ -680,11 +682,23 @@ class Notifier:
                 self.log_fn(f"{datetime.now():%Y-%m-%d %H:%M} | 防社死 | 有一条提醒没发出去：{reason}")
             except Exception:  # noqa: BLE001
                 pass
+        if reason and reason != self._quiet_logged and self.event_fn is not None:
+            info = self._info or {}
+            level = info.get("level")
+            try:
+                self.event_fn({**info, "kind": "blocked", "title": "防社死拦下",
+                               "message": f"有一条{'L' + str(level) + ' ' if level else ''}提醒没发出去",
+                               "why": f"{reason}。等这个状态结束，该提醒的还会提醒"
+                                      + ("（回归提醒除外）。" if level == 1 else "。")})
+            except Exception:  # noqa: BLE001
+                pass
         self._quiet_logged = reason
         return bool(reason)
 
-    def spawn(self, start: Callable[[], object]) -> bool:
-        """额度允许就起一个子进程（start() 必须立刻返回），返回是否起了。"""
+    def spawn(self, start: Callable[[], object], info: dict | None = None) -> bool:
+        """额度允许就起一个子进程（start() 必须立刻返回），返回是否起了。
+        info：这条提醒的摘要（级别、断点），被防社死拦下时写进提醒档案。"""
+        self._info = info
         if self.blocked():
             return False
         self.child_at = self.clock()
@@ -693,6 +707,17 @@ class Notifier:
 
     def mute(self, seconds: float) -> None:
         self.mute_until = max(self.mute_until, self.clock() + seconds)
+
+    def unmute(self) -> None:
+        """工作台上的「取消静音」：L4 熔断的静音也一并解除（用户自己说了算）。"""
+        self.mute_until = 0.0
+
+    def status(self) -> dict:
+        """给工作台看的实时状态（秒数都是「还剩多久」）。"""
+        now = self.clock()
+        cool = self.cooldown - (now - self.spoke_at) if self.spoke_at is not None else 0.0
+        return {"mute_left": max(0.0, self.mute_until - now), "cooldown_left": max(0.0, cool),
+                "speaking": self.child is not None}
 
 
 def make_return_hook(spawn: Callable[[float], object] = spawn_assistant,
@@ -703,7 +728,7 @@ def make_return_hook(spawn: Callable[[float], object] = spawn_assistant,
     notifier = notifier or Notifier(cooldown, clock)
 
     def on_return(at: float) -> None:
-        notifier.spawn(lambda: spawn(at))
+        notifier.spawn(lambda: spawn(at), {"level": 1})
     return on_return
 
 
@@ -718,10 +743,19 @@ def cmd_run(args) -> None:
     import levels as lv            # 函数内导入：levels 经 assistant 间接导入了本模块
     from quiet import quiet_reason
     levels = frozenset() if args.no_assistant else lv.enabled_levels()
-    notifier = Notifier(quiet_fn=quiet_reason, log_fn=append_reminder_log)   # 所有级别共用一份冷却/静音/防社死
+    import journal
+    notifier = Notifier(quiet_fn=quiet_reason, log_fn=append_reminder_log,   # 所有级别共用一份冷却/静音/防社死
+                        event_fn=journal.record)
     tracker = Tracker(conn, args.interval, args.idle, args.verbose,
                       on_return=make_return_hook(notifier=notifier) if 1 in levels else None,
                       guardian=lv.make_guardian(levels, notifier))
+    ui_server = None
+    if not args.no_ui:
+        try:
+            import ui                  # 工作台：本机网页，守护线程，没人访问时 CPU 为 0
+            ui_server = ui.start_background(notifier, levels)
+        except Exception as exc:  # noqa: BLE001  工作台出任何问题都不影响记录
+            print(f"[提示] 工作台没能启动，记录照常：{exc!r}", file=sys.stderr, flush=True)
     print(f"开始记录（会话 #{tracker.session_id}），数据库：{DB_PATH.name}"
           + (f"，{args.duration:g} 秒后自动停止" if args.duration else "，Ctrl+C 停止")
           + f"。提醒级别：{lv.describe_levels(levels)}", flush=True)
@@ -732,6 +766,9 @@ def cmd_run(args) -> None:
     except KeyboardInterrupt:
         pass
     finally:
+        if ui_server is not None:
+            import ui
+            ui.stop_background(ui_server)
         tracker.finish()
         conn.close()
         remove_pid()
@@ -749,6 +786,55 @@ def autostart_command() -> str:
     return f'"{pyw if pyw.exists() else exe}" "{Path(__file__).resolve()}" run'
 
 
+def cmd_ui(args) -> None:
+    import ui
+    ui.open_ui(demo=args.demo)
+
+
+SHORTCUT_PATH = Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Work Trail.lnk"
+# WScript.Shell 保存快捷方式时会把中文等非 ASCII 字符变成「?」（项目放在中文文件夹、用户名是中文时快捷方式就打不开），
+# 所以它只负责建出文件，目标、参数、工作目录、说明都用 Shell.Application 的 ShellLinkObject 写（它按 Unicode 保存），
+# 最后读回来核对路径真的存在，不对就报错，不留一个坏掉的快捷方式。
+SHORTCUT_PS = r"""
+$ErrorActionPreference = 'Stop'
+$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:WT_LNK)
+$s.TargetPath = "$env:SystemRoot\System32\cmd.exe"
+$s.Save()
+$dir = [System.IO.Path]::GetDirectoryName($env:WT_LNK)
+$leaf = [System.IO.Path]::GetFileName($env:WT_LNK)
+$link = (New-Object -ComObject Shell.Application).Namespace($dir).ParseName($leaf).GetLink
+$link.Path = $env:WT_EXE
+$link.Arguments = $env:WT_ARGS
+$link.WorkingDirectory = $env:WT_DIR
+$link.Description = $env:WT_DESC
+$link.Save()
+$check = (New-Object -ComObject Shell.Application).Namespace($dir).ParseName($leaf).GetLink
+if (-not (Test-Path -LiteralPath $check.Path) -or -not (Test-Path -LiteralPath $check.WorkingDirectory)) {
+    Remove-Item -LiteralPath $env:WT_LNK
+    exit 3
+}
+"""
+
+
+def make_shortcut(path: Path = SHORTCUT_PATH) -> bool:
+    """开始菜单里放一个「Work Trail」：点它打开工作台（pythonw，不弹黑窗口）。失败只返回 False。"""
+    import base64
+    exe = Path(sys.executable)
+    pyw = exe.with_name("pythonw.exe")
+    env = {**os.environ, "WT_LNK": str(path), "WT_EXE": str(pyw if pyw.exists() else exe),
+           "WT_ARGS": f'"{Path(__file__).resolve()}" ui', "WT_DIR": str(Path(__file__).resolve().parent),
+           "WT_DESC": "Work Trail 工作台"}
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        r = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
+                            "-EncodedCommand", base64.b64encode(SHORTCUT_PS.encode("utf-16-le")).decode("ascii")],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           env=env, timeout=20, creationflags=subprocess.CREATE_NO_WINDOW)
+        return r.returncode == 0 and path.exists()
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def cmd_install(args) -> None:
     import winreg
     cmd = autostart_command()
@@ -757,6 +843,10 @@ def cmd_install(args) -> None:
     print(f"已设置开机自启：下次登录后静默记录。\n  启动命令：{cmd}\n"
           "  想立刻开始：python tracker.py start（后台静默，不占终端；重复启动会自动跳过）。\n"
           "  取消：python tracker.py uninstall（或在任务管理器 →「启动应用」里禁用 WorkTrail）")
+    if make_shortcut():
+        print("已在开始菜单放了「Work Trail」：点它打开工作台（也可以运行 python tracker.py ui）。")
+    else:
+        print("开始菜单快捷方式没建成（不影响使用）：想看工作台就运行 python tracker.py ui。")
 
 
 def cmd_uninstall(args) -> None:
@@ -768,6 +858,11 @@ def cmd_uninstall(args) -> None:
         print("已取消开机自启。数据（timeline.db、profile.json、reminders.log）都还在，想删可以手动删除。")
     except FileNotFoundError:
         print("本来就没有设置开机自启。")
+    try:
+        SHORTCUT_PATH.unlink()
+        print("已删除开始菜单里的「Work Trail」。")
+    except OSError:
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -1000,6 +1095,18 @@ def cmd_doctor(args) -> None:
 
     reason = quiet_reason()
     print(f"  防社死护栏  ：{'此刻会拦下提醒：' + reason if reason else '此刻可以正常提醒'}")
+    try:
+        import ui
+        url = ui.running_url()
+    except Exception:  # noqa: BLE001
+        url = None
+    if url:
+        print("  工作台      ：正常（python tracker.py ui 打开；通知上的「查看上下文」也能直达）")
+    elif is_running():
+        print("  工作台      ：记录器在跑，但工作台没开（可能是旧版本：stop 再 start 即可）")
+    else:
+        print("  工作台      ：记录器没跑，python tracker.py ui 会临时打开一个只读的")
+    print(f"  开始菜单    ：{'已有「Work Trail」' if SHORTCUT_PATH.exists() else '没有（python tracker.py install 会创建）'}")
     if getattr(args, "no_toast", False):
         return
     ok = notify_toast("Work Trail 部署成功", "这是一条静音测试通知。以后的提醒都会这样出现在右下角，几秒后自动收起。")
@@ -1082,7 +1189,11 @@ def main() -> None:
     p_run.add_argument("--no-habits", action="store_true", help="不自动维护长期画像")
     p_run.add_argument("--no-assistant", action="store_true",
                        help="关闭所有自动提醒（L1–L4），只记录；按级别开关用 .env 的 WORKTRAIL_LEVELS")
+    p_run.add_argument("--no-ui", action="store_true", help="不启动工作台（本机网页）")
     p_run.set_defaults(func=cmd_run)
+    p_ui = sub.add_parser("ui", help="打开工作台：看刚才的提醒、断点、往期提醒、一键静音")
+    p_ui.add_argument("--demo", action="store_true", help="用虚构数据看完整效果（也用来截图）")
+    p_ui.set_defaults(func=cmd_ui)
 
     p_inst = sub.add_parser("install", help="开机自启（静默，无窗口）")
     p_inst.set_defaults(func=cmd_install)

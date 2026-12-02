@@ -45,7 +45,8 @@ from datetime import datetime
 from pathlib import Path
 
 from insights import (DEEP_FOCUS, FocusBlock, Segment, absorb_passive, build_focus_blocks, load_segments)
-from distractions import target as distraction_target
+import journal
+from distractions import COMM_APPS, target as distraction_target
 from llm import LLMUnavailable, chat_json, load_env
 from tracker import DB_PATH, open_db
 
@@ -530,7 +531,16 @@ $ErrorActionPreference = 'Stop'
 [void][Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
 [void][Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime]
 $x = New-Object Windows.Data.Xml.Dom.XmlDocument
-$x.LoadXml('<toast duration="short"><visual><binding template="ToastGeneric"><text></text><text></text></binding></visual><audio silent="true"/></toast>')
+$open = ''
+$actions = ''
+if ($env:WT_TOAST_URL) {
+    # 点通知本身、或点「查看上下文」按钮：用默认浏览器打开本机工作台，定位到这条提醒
+    $u = [System.Security.SecurityElement]::Escape($env:WT_TOAST_URL)
+    $label = [System.Security.SecurityElement]::Escape($env:WT_TOAST_ACTION)
+    $open = ' activationType="protocol" launch="' + $u + '"'
+    $actions = '<actions><action content="' + $label + '" activationType="protocol" arguments="' + $u + '"/></actions>'
+}
+$x.LoadXml('<toast duration="short"' + $open + '><visual><binding template="ToastGeneric"><text></text><text></text></binding></visual>' + $actions + '<audio silent="true"/></toast>')
 $t = $x.GetElementsByTagName('text')
 [void]$t.Item(0).AppendChild($x.CreateTextNode($env:WT_TOAST_TITLE))
 [void]$t.Item(1).AppendChild($x.CreateTextNode($env:WT_TOAST_BODY))
@@ -542,14 +552,16 @@ $n.ExpirationTime = [DateTimeOffset]::Now.AddMinutes(30)
 """
 
 
-def notify_toast(title: str, body: str, timeout: float = 15) -> bool:
-    """发一条系统通知。成功返回 True；任何失败（非 Windows、PowerShell 被禁用、超时）都只返回 False。"""
+def notify_toast(title: str, body: str, timeout: float = 15, url: str | None = None) -> bool:
+    """发一条系统通知。成功返回 True；任何失败（非 Windows、PowerShell 被禁用、超时）都只返回 False。
+    url：本机工作台地址（journal.ui_link）。有它时点通知、或点「查看上下文」按钮会打开工作台；
+    这是用户主动点的，不算抢焦点。"""
     if os.name != "nt":
         return False
     try:
         encoded = base64.b64encode(TOAST_PS.encode("utf-16-le")).decode("ascii")
         env = {**os.environ, "WT_TOAST_TITLE": title, "WT_TOAST_BODY": body,
-               "WT_TOAST_APP": TOAST_APP_ID}
+               "WT_TOAST_APP": TOAST_APP_ID, "WT_TOAST_URL": url or "", "WT_TOAST_ACTION": "查看上下文"}
         r = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
                             "-EncodedCommand", encoded],
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -557,6 +569,74 @@ def notify_toast(title: str, body: str, timeout: float = 15) -> bool:
         return r.returncode == 0
     except Exception:  # noqa: BLE001
         return False
+
+
+def app_label(process: str) -> str:
+    """进程名 → 用户熟悉的软件名（沟通软件用中文名）。"""
+    return COMM_APPS.get(Path(process).stem.lower()) or friendly_app(process)
+
+
+def window_info(b: FocusBlock, minutes: float | None = None) -> dict:
+    """一个窗口的档案信息。聊天窗口的标题往往是联系人或群名：档案里也不留，只记是哪个软件。"""
+    comm = Path(b.process).stem.lower() in COMM_APPS
+    return {"process": b.process, "app": app_label(b.process),
+            "title": "（聊天窗口）" if comm else b.title,
+            "minutes": _minutes(b.active_sec if minutes is None else minutes)}
+
+
+def return_event(ev: ReturnEvent, guard: Guard | None, msg: str, source: str, at: float) -> dict:
+    """L1 回归提醒 → 档案事件（读档台用）。"""
+    bp = ev.breakpoint
+    task = main_title(bp.title) or app_label(bp.process)
+    cut = distraction_target(ev.cut_by.process, ev.cut_by.title) if ev.cut_by is not None else None
+    why = (f"你离开断点约 {_minutes(ev.away_sec)} 分钟后回到电脑前。"
+           f"离开前在「{task}」上连续投入了 {_minutes(bp.active_sec)} 分钟")
+    why += f"，是被{cut}拉走的。" if cut else "。"
+    if guard is not None and guard.active:
+        if guard.golden_span:
+            why += f"此刻在你的黄金时段（{guard.golden_span}），还剩约 {guard.golden_left_min} 分钟。"
+        if guard.weak_app:
+            why += f"{guard.weak_app}是你平时进去不容易回来的软件。"
+    steps = [f"{datetime.fromtimestamp(bp.end):%H:%M} 离开「{task}」"]
+    for b in ev.after[:4]:
+        if b.state != "active":
+            steps.append(f"离开电脑 {_minutes(b.end - b.start)} 分钟")
+        else:
+            name = distraction_target(b.process, b.title) or app_label(b.process)
+            steps.append(f"{name} {_minutes(b.active_sec)} 分钟")
+    guarded = guard is not None and guard.active
+    return {"kind": "remind", "level": 1, "at": at, "message": msg, "source": source,
+            "title": "Work Trail · 护卫模式" if guarded else "Work Trail · 回归提醒",
+            "why": why, "path": " → ".join(steps),
+            "breakpoint": {**window_info(bp), "end": bp.end},
+            "related": [window_info(b) for b in ev.before],
+            "targets": [cut] if cut else [],
+            "guard": guard.reasons if guarded else []}
+
+
+def nudge_event(p: dict, msg: str, source: str, at: float) -> dict:
+    """L2–L4 提醒 → 档案事件。p 是 levels.Guardian 给的 payload。"""
+    level = p.get("level")
+    task = main_title(p.get("task") or "") or app_label(p.get("process") or "")
+    names = [n for n, _ in p.get("where") or []]
+    if level == 4:
+        why = (f"过去 40 分钟里，你从{'、'.join(names) or '分心目标'}回到正事 {p.get('trips', 3)} 次，"
+               "每次都超过 1 分钟。来回切最耗神，所以先静音 1 小时。")
+    elif level == 3:
+        why = (f"你刚在「{task}」上专注了 {p.get('task_min')} 分钟，"
+               + (f"此刻在你的黄金时段（{p['golden']}），" if p.get("golden") else "")
+               + f"进了平时不容易抽身的{p.get('target')}已经 {p.get('stay_min')} 分钟。")
+    else:
+        where = "、".join(f"{n} {m} 分钟" for n, m in p.get("where") or []) or "别处"
+        why = (f"你在「{task}」上投入了 {p.get('task_min')} 分钟，之后滑走了 {p.get('drift_min')} 分钟，"
+               f"主要在{where}，此刻还在那里。")
+    bp = None
+    if p.get("task"):
+        bp = {"process": p.get("process") or "", "app": app_label(p.get("process") or ""),
+              "title": p.get("task"), "minutes": p.get("task_min"), "end": p.get("task_end")}
+    return {"kind": "remind", "level": level, "at": at, "message": msg, "source": source,
+            "title": NUDGE_TITLES.get(level, "Work Trail"), "why": why, "path": p.get("path"),
+            "breakpoint": bp, "related": p.get("related") or [], "targets": names}
 
 
 def auto_remind(at: float, offline: bool = False, db_path: Path = DB_PATH,
@@ -578,9 +658,10 @@ def auto_remind(at: float, offline: bool = False, db_path: Path = DB_PATH,
     show_card(msg, source, shown_guard)
     mode = f" · 护卫（{'、'.join(guard.reasons)}）" if shown_guard and shown_guard.active else ""
     append_log(f"{datetime.fromtimestamp(at):%Y-%m-%d %H:%M} | {source}{mode} | {msg}", log_path)
+    event = journal.record(return_event(ev, shown_guard, msg, source, at), Path(log_path).with_suffix(".jsonl"))
     if notify:
         title = "Work Trail" + (f" · 护卫模式（{'、'.join(guard.reasons)}）" if mode else " · 回归提醒")
-        notify_toast(title, msg)
+        notify_toast(title, msg, url=journal.ui_link(f"e={event['id']}"))
     return msg
 
 
@@ -650,8 +731,9 @@ def nudge(p: dict, offline: bool = False, notify: bool = True, log_path: Path = 
     print(f"\n┌{'─' * 56}┐\n  {msg}\n└{'─' * 56}┘\n  {title}，来源：{source}")
     append_log(f"{datetime.fromtimestamp(at or time.time()):%Y-%m-%d %H:%M} | L{level} · {source} | {msg}",
                log_path)
+    event = journal.record(nudge_event(p, msg, source, at or time.time()), Path(log_path).with_suffix(".jsonl"))
     if notify:
-        notify_toast(title, msg)
+        notify_toast(title, msg, url=journal.ui_link(f"e={event['id']}"))
     return msg
 
 

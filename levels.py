@@ -37,7 +37,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-from assistant import PROFILE_PATH, append_log, exempt_targets, find_return_breakpoint, load_profile
+import journal
+from assistant import (PROFILE_PATH, app_label, append_log, exempt_targets, find_return_breakpoint,
+                       load_profile, main_title, window_info)
 from distractions import COMM_APPS, target
 from insights import DEEP_FOCUS, FocusBlock, Segment, absorb_passive, build_focus_blocks
 from llm import load_env
@@ -94,12 +96,15 @@ class Guardian:
     def __init__(self, levels: frozenset[int], notifier,
                  spawn_nudge: Callable[[dict], object] | None = None,
                  profile_fn: Callable[[float], dict | None] | None = None,
-                 log_fn: Callable[[str], None] | None = None):
+                 log_fn: Callable[[str], None] | None = None,
+                 event_fn: Callable[[dict], object] | None = None):
         self.levels = levels
         self.notifier = notifier
         self.spawn_nudge = spawn_nudge or spawn_nudge_process
         self.profile_fn = profile_fn or (lambda now: load_profile(PROFILE_PATH, now))
         self.log_fn = log_fn or append_log
+        # 提醒档案（工作台用）。测试传了自己的 log_fn 却没传 event_fn 时不写档案，免得污染真实文件
+        self.event_fn = event_fn or (journal.record if log_fn is None else (lambda e: None))
         self.segs: list[Segment] = []
         self.fired: dict[tuple, float] = {}       # 断点 → L2/L3 提醒的时刻
         self.archived: set[tuple] = set()          # L4② 归档的断点：不再催
@@ -194,8 +199,10 @@ class Guardian:
                 lost[target(s.process, s.title)] += s.duration
         share = sum(lost.values()) / total if total else 0.0
         base = {"task": anchor.title, "process": anchor.process, "task_min": _mins(anchor.active_sec),
-                "drift_min": _mins(now - anchor.end),
-                "where": [[name, _mins(sec)] for name, sec in lost.most_common(2)]}
+                "drift_min": _mins(now - anchor.end), "task_end": anchor.end,
+                "where": [[name, _mins(sec)] for name, sec in lost.most_common(2)],
+                "related": [window_info(b) for b in found[2]],
+                "path": self._path(anchor, after)}
 
         if episode in self.fired:
             # L4②：提醒过了、此刻还泡在分心目标里 → 不再发通知，无声退下
@@ -206,6 +213,13 @@ class Guardian:
                 self.log_fn(f"{datetime.fromtimestamp(now):%Y-%m-%d %H:%M} | L4 熔断（无声） | "
                             f"提醒过「{anchor.title}」后又过了 {_mins(now - self.fired[episode])} 分钟仍未回去："
                             f"静音 60 分钟，这个断点不再催")
+                self._event({"kind": "silent", "level": 4, "at": now, "title": "L4 无声退下",
+                             "message": "没有发通知：静音 60 分钟，这个断点不再催",
+                             "why": f"提醒过「{main_title(anchor.title)}」之后，又过了 "
+                                    f"{_mins(now - self.fired[episode])} 分钟你仍在分心目标里。"
+                                    "再催只会更烦，所以安静退下，等你自己回来。",
+                             "path": base["path"], "breakpoint": self._bp(anchor), "related": base["related"],
+                             "targets": [n for n, _ in base["where"]]})
                 return "L4b"
             return None
 
@@ -231,8 +245,35 @@ class Guardian:
             return self._fire(2, episode, now, {**base, "level": 2})
         return None
 
+    def _event(self, event: dict) -> None:
+        try:
+            self.event_fn(event)
+        except Exception:  # noqa: BLE001  档案写不进去不影响提醒
+            pass
+
+    @staticmethod
+    def _bp(anchor: FocusBlock) -> dict:
+        return {**window_info(anchor), "end": anchor.end}
+
+    @staticmethod
+    def _path(anchor: FocusBlock, after: list[Segment]) -> str:
+        """「14:15 离开「a.py」→ 哔哩哔哩 16 分钟 → Edge 2 分钟」：同一个去处连着的合并，最多 4 段。"""
+        steps: list[list] = []
+        for s in after:
+            name = target(s.process, s.title) or app_label(s.process)
+            if steps and steps[-1][0] == name:
+                steps[-1][1] += s.duration
+            else:
+                steps.append([name, s.duration])
+        head = f"{datetime.fromtimestamp(anchor.end):%H:%M} 离开「{main_title(anchor.title)}」"
+        return " → ".join([head] + [f"{n} {_mins(sec)} 分钟" for n, sec in steps[:4] if sec >= 30])
+
     def _fire(self, level: int, episode: tuple, now: float, payload: dict) -> str | None:
-        if not self.notifier.spawn(lambda: self.spawn_nudge(payload)):
+        info = {"level": level, "breakpoint": {"process": payload["process"], "app": app_label(payload["process"]),
+                                               "title": payload["task"], "minutes": payload["task_min"],
+                                               "end": payload["task_end"]},
+                "path": payload["path"], "targets": [n for n, _ in payload["where"]]}
+        if not self.notifier.spawn(lambda: self.spawn_nudge(payload), info):
             return None                                    # 冷却/静音/上一个还没说完：下一分钟再看
         self.fired[episode] = now
         return f"L{level}"
@@ -289,11 +330,19 @@ class Guardian:
         cur = recent[-1]
         payload = {"level": 4, "task": cur.title, "process": cur.process, "trips": trips,
                    "where": [[name, n] for name, n in lost.most_common(2)]}
-        spoke = self.notifier.spawn(lambda: self.spawn_nudge(payload))
+        spoke = self.notifier.spawn(lambda: self.spawn_nudge(payload),
+                                    {"level": 4, "targets": [n for n, _ in payload["where"]]})
         self.notifier.mute(MUTE)
         if not spoke:
             self.log_fn(f"{datetime.fromtimestamp(now):%Y-%m-%d %H:%M} | L4 熔断（冷却中，未发通知） | "
                         f"「{cur.title}」40 分钟内被打断 {trips} 次：静音 60 分钟")
+            self._event({"kind": "silent", "level": 4, "at": now, "title": "L4 专注熔断（未发通知）",
+                         "message": "刚提醒过别的事，这次没发通知，但同样静音 60 分钟",
+                         "why": f"过去 40 分钟里，你从{'、'.join(n for n, _ in payload['where']) or '分心目标'}"
+                                f"回到正事 {trips} 次，每次都超过 1 分钟。",
+                         "breakpoint": {"process": cur.process, "app": app_label(cur.process),
+                                        "title": cur.title, "minutes": None, "end": now},
+                         "targets": [n for n, _ in payload["where"]]})
         return "L4a"
 
     def _prune(self, now: float) -> None:
