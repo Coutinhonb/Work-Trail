@@ -30,6 +30,8 @@ settings.local.json
 
 # --- 日志与导出数据（可能含窗口标题） ---
 *.log
+# 后台记录器的进程号文件（tracker.py start/stop/status 用）
+tracker.pid
 logs/
 exports/
 *.csv

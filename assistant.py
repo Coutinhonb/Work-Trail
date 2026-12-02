@@ -227,7 +227,11 @@ def _block_info(b: FocusBlock) -> dict:
         return {"活动": "离开电脑（无键鼠操作）", "时长_分钟": _minutes(b.end - b.start)}
     if b.state == "no_window":
         return {"活动": "锁屏", "时长_分钟": _minutes(b.end - b.start)}
-    info = {"软件": b.process, "窗口标题": b.title, "净投入_分钟": _minutes(b.active_sec)}
+    from distractions import COMM_APPS
+    comm = COMM_APPS.get(Path(b.process).stem.lower())
+    # 聊天软件的窗口标题往往就是联系人姓名或群名：永远不上传，只说是哪个软件
+    info = {"软件": comm or b.process, "窗口标题": "（聊天窗口，标题不上传）" if comm else b.title,
+            "净投入_分钟": _minutes(b.active_sec)}
     if b.interruptions:
         counts = Counter(s.process for s in b.interruptions)
         info["期间被打断"] = "，".join(f"{p} {n} 次" for p, n in counts.most_common(3))

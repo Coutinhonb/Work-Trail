@@ -22,6 +22,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime
 
+from title_rules import REDACTED, is_private
 from tracker import DB_PATH, LOCK_NAME, LOCK_PROCESSES, open_db
 
 INTERRUPT_TOLERANCE = 120.0  # 离开不超过 2 分钟又回来 → 算同一个专注块里的一次打断
@@ -163,6 +164,8 @@ def rows_to_segments(rows) -> list[Segment]:
     for s in segs:
         if s.state == "active" and s.process.lower() in LOCK_PROCESSES:
             s.state, s.process, s.title = "no_window", LOCK_NAME, ""
+        elif s.title != REDACTED and is_private(s.title):
+            s.title = REDACTED          # 脱敏规则上线前的旧数据、或之后新加的敏感词：读出来时也遮住
     return segs
 
 

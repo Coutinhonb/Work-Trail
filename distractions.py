@@ -34,6 +34,20 @@ SITES = {
     "Twitter/X": ("/ x", "twitter"),
     "Reddit": ("reddit",),
     "Netflix": ("netflix",),
+    # 2026-12-03 补全：知乎也算 —— 有人在上面查技术问题，但「免疫力高自动豁免」会保护这类人
+    "知乎": ("知乎", "zhihu"),
+    "虎扑": ("虎扑", "hupu"),
+    "豆瓣": ("豆瓣", "douban"),
+    "今日头条": ("今日头条", "toutiao"),
+    "西瓜视频": ("西瓜视频", "ixigua"),
+    "TikTok": ("tiktok",),
+    "Instagram": ("instagram",),
+    "Facebook": ("facebook",),
+    "Twitch": ("twitch",),
+    # 网页版沟通工具：显示名和桌面版一致，免疫力合在一起算
+    "Slack": ("slack",),
+    "Discord": ("discord",),
+    "Telegram": ("telegram",),
 }
 
 

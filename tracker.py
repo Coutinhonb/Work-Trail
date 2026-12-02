@@ -21,6 +21,7 @@ Work Trail —— Windows 工作轨迹记录器（PoC）
 from __future__ import annotations
 
 import argparse
+import os
 import ctypes
 import ctypes.wintypes as wt
 import sqlite3
@@ -33,7 +34,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-from title_rules import clean_title
+from title_rules import REDACTED, clean_title, is_private
 
 DB_PATH = Path(__file__).resolve().with_name("timeline.db")
 SCHEMA_VERSION = 2
@@ -228,6 +229,9 @@ def take_snapshot(idle_threshold: float) -> Snapshot:
         if name.lower() in LOCK_PROCESSES:
             # 锁屏界面也是一个「前台窗口」，但人并不在：记成离开，不能当成在工作
             return Snapshot("no_window", LOCK_NAME, "", "", 0)
+        if is_private(title):
+            # 无痕窗口 / 命中敏感词：标题根本不落盘（原始标题、核心标题都换成占位），只留进程名和时长
+            return Snapshot("active", name, exe_path, REDACTED, pid, REDACTED)
         return Snapshot("active", name, exe_path, title or "[无标题]", pid)
     except Exception as exc:  # noqa: BLE001  任何底层异常都兜底成「未知」
         return Snapshot("active", "[采集失败]", "", f"{type(exc).__name__}", 0)
@@ -474,12 +478,16 @@ class Tracker:
             self.conn.commit()
 
     def run(self, duration: float | None, maintenance: Callable[[], None] | None = None,
-            maintenance_every: float = MAINTENANCE_INTERVAL) -> None:
-        """maintenance：低频维护任务（检查画像是否过期），启动时跑一次，之后每 maintenance_every 秒一次。"""
+            maintenance_every: float = MAINTENANCE_INTERVAL,
+            stop_check: Callable[[], bool] | None = None) -> None:
+        """maintenance：低频维护任务（检查画像是否过期），启动时跑一次，之后每 maintenance_every 秒一次。
+        stop_check：每轮问一次「是不是该停了」（tracker.py stop 发来的信号），是就正常收尾退出。"""
         deadline = time.monotonic() + duration if duration else None
         next_tick = time.monotonic()
         next_maint = next_tick
         while deadline is None or time.monotonic() < deadline:
+            if stop_check is not None and stop_check():
+                break
             if maintenance and time.monotonic() >= next_maint:
                 next_maint = time.monotonic() + maintenance_every
                 try:
@@ -572,12 +580,18 @@ class Notifier:
     读退出码用非阻塞的 poll()，绝不等待子进程，主循环不会被卡住。"""
 
     def __init__(self, cooldown: float = RETURN_COOLDOWN,
-                 clock: Callable[[], float] = time.monotonic):
+                 clock: Callable[[], float] = time.monotonic,
+                 quiet_fn: Callable[[], str | None] | None = None,
+                 log_fn: Callable[[str], None] | None = None):
+        """quiet_fn：防社死护栏（quiet.quiet_reason），返回「现在不适合出声」的原因。
+        被它拦下的那次不占冷却、也不算「已提醒过」：开完会、退出全屏后，该提醒的还会提醒。"""
         self.cooldown, self.clock = cooldown, clock
+        self.quiet_fn, self.log_fn = quiet_fn, log_fn
         self.child = None
         self.child_at: float | None = None
         self.spoke_at: float | None = None
         self.mute_until = 0.0
+        self._quiet_logged: str | None = None
 
     def _reap(self) -> bool:
         """上一个子进程还在跑 → True。跑完了就记下它有没有出声。"""
@@ -598,7 +612,25 @@ class Notifier:
         now = self.clock()
         if now < self.mute_until:
             return True
-        return self.spoke_at is not None and now - self.spoke_at < self.cooldown
+        if self.spoke_at is not None and now - self.spoke_at < self.cooldown:
+            return True
+        return self._quiet()
+
+    def _quiet(self) -> bool:
+        """防社死：只在前面的条件都放行、真要出声时才检查（几毫秒）。同一个原因只记一次日志。"""
+        reason = None
+        if self.quiet_fn is not None:
+            try:
+                reason = self.quiet_fn()
+            except Exception:  # noqa: BLE001  检测出错当作可以出声
+                reason = None
+        if reason and reason != self._quiet_logged and self.log_fn is not None:
+            try:
+                self.log_fn(f"{datetime.now():%Y-%m-%d %H:%M} | 防社死 | 有一条提醒没发出去：{reason}")
+            except Exception:  # noqa: BLE001
+                pass
+        self._quiet_logged = reason
+        return bool(reason)
 
     def spawn(self, start: Callable[[], object]) -> bool:
         """额度允许就起一个子进程（start() 必须立刻返回），返回是否起了。"""
@@ -629,10 +661,13 @@ def cmd_run(args) -> None:
         print("记录器已经在运行了（可能是开机自启的那个），本次直接退出。", flush=True)
         return
     enable_power_saving()
+    write_pid()
+    stop_check = make_stop_check()
     conn = open_db()
     import levels as lv            # 函数内导入：levels 经 assistant 间接导入了本模块
+    from quiet import quiet_reason
     levels = frozenset() if args.no_assistant else lv.enabled_levels()
-    notifier = Notifier()          # 所有级别共用一份冷却/静音
+    notifier = Notifier(quiet_fn=quiet_reason, log_fn=append_reminder_log)   # 所有级别共用一份冷却/静音/防社死
     tracker = Tracker(conn, args.interval, args.idle, args.verbose,
                       on_return=make_return_hook(notifier=notifier) if 1 in levels else None,
                       guardian=lv.make_guardian(levels, notifier))
@@ -641,12 +676,14 @@ def cmd_run(args) -> None:
           + f"。提醒级别：{lv.describe_levels(levels)}", flush=True)
     cpu0, wall0 = time.process_time(), time.monotonic()
     try:
-        tracker.run(args.duration, None if args.no_habits else make_habits_maintenance())
+        tracker.run(args.duration, None if args.no_habits else make_habits_maintenance(),
+                    stop_check=stop_check)
     except KeyboardInterrupt:
         pass
     finally:
         tracker.finish()
         conn.close()
+        remove_pid()
     cpu, wall = time.process_time() - cpu0, time.monotonic() - wall0
     print(f"记录结束：运行 {wall:.1f}s，消耗 CPU 时间 {cpu:.3f}s"
           f"（平均占用约 {cpu / wall * 100 if wall else 0:.3f}% 单核）", flush=True)
@@ -667,18 +704,261 @@ def cmd_install(args) -> None:
     with winreg.CreateKey(winreg.HKEY_CURRENT_USER, AUTOSTART_KEY) as key:
         winreg.SetValueEx(key, AUTOSTART_NAME, 0, winreg.REG_SZ, cmd)
     print(f"已设置开机自启：下次登录后静默记录。\n  启动命令：{cmd}\n"
-          "  想立刻开始，可以直接运行一次 python tracker.py run（重复启动会自动退出）。\n"
+          "  想立刻开始：python tracker.py start（后台静默，不占终端；重复启动会自动跳过）。\n"
           "  取消：python tracker.py uninstall（或在任务管理器 →「启动应用」里禁用 WorkTrail）")
 
 
 def cmd_uninstall(args) -> None:
     import winreg
+    cmd_stop(args)
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_KEY, 0, winreg.KEY_SET_VALUE) as key:
             winreg.DeleteValue(key, AUTOSTART_NAME)
-        print("已取消开机自启。正在后台运行的那个记录器不受影响，可在任务管理器里结束 pythonw.exe。")
+        print("已取消开机自启。数据（timeline.db、profile.json、reminders.log）都还在，想删可以手动删除。")
     except FileNotFoundError:
         print("本来就没有设置开机自启。")
+
+
+# ---------------------------------------------------------------------------
+# 后台生命周期：start / status / stop / doctor
+# 开机自启跑的是没有窗口的 pythonw，普通用户看不见它；这几条命令让它「看得见、管得住」。
+# ---------------------------------------------------------------------------
+PID_PATH = Path(__file__).resolve().with_name("tracker.pid")      # 已被 .gitignore 忽略
+STOP_EVENT_NAME = r"Local\WorkTrail.Stop"
+REMINDER_LOG_PATH = Path(__file__).resolve().with_name("reminders.log")
+STALE_AFTER = 60.0     # 记录器每 15 秒（FLUSH_INTERVAL）写一次库；超过 4 个周期没写才算「卡住了」
+SYNCHRONIZE, EVENT_MODIFY_STATE, PROCESS_TERMINATE = 0x00100000, 0x0002, 0x0001
+STILL_ACTIVE = 259
+_stop_event = None
+
+
+def append_reminder_log(line: str) -> None:
+    try:
+        with REMINDER_LOG_PATH.open("a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+
+
+def write_pid() -> None:
+    try:
+        PID_PATH.write_text(str(os.getpid()), encoding="ascii")
+    except OSError:
+        pass
+
+
+def remove_pid() -> None:
+    try:
+        if PID_PATH.read_text(encoding="ascii").strip() == str(os.getpid()):
+            PID_PATH.unlink()
+    except OSError:
+        pass
+
+
+def read_pid() -> int | None:
+    try:
+        return int(PID_PATH.read_text(encoding="ascii").strip())
+    except (OSError, ValueError):
+        return None
+
+
+def make_stop_check() -> Callable[[], bool] | None:
+    """建一个命名事件，tracker.py stop 把它点亮，主循环每轮看一眼（不等待，耗时可忽略）。"""
+    global _stop_event
+    try:
+        kernel32.CreateEventW.restype = wt.HANDLE
+        kernel32.CreateEventW.argtypes = [ctypes.c_void_p, wt.BOOL, wt.BOOL, wt.LPCWSTR]
+        kernel32.ResetEvent.argtypes = [wt.HANDLE]
+        kernel32.WaitForSingleObject.argtypes = [wt.HANDLE, wt.DWORD]
+        kernel32.WaitForSingleObject.restype = wt.DWORD
+        _stop_event = kernel32.CreateEventW(None, True, False, STOP_EVENT_NAME)
+        if not _stop_event:
+            return None
+        kernel32.ResetEvent(_stop_event)              # 上次 stop 留下的信号不算数
+        return lambda: kernel32.WaitForSingleObject(_stop_event, 0) == 0
+    except Exception:  # noqa: BLE001  拿不到就只是不能被优雅叫停，记录照常
+        return None
+
+
+def is_running() -> bool:
+    """记录器在不在跑：看它的命名互斥量在不在（比看 PID 可靠，PID 可能被别的程序复用）。"""
+    kernel32.OpenMutexW.restype = wt.HANDLE
+    kernel32.OpenMutexW.argtypes = [wt.DWORD, wt.BOOL, wt.LPCWSTR]
+    h = kernel32.OpenMutexW(SYNCHRONIZE, False, MUTEX_NAME)
+    if h:
+        kernel32.CloseHandle(h)
+        return True
+    return False
+
+
+def _wait(cond: Callable[[], bool], seconds: float) -> bool:
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if cond():
+            return True
+        time.sleep(0.2)
+    return cond()
+
+
+def last_write_age(db_path: Path = DB_PATH) -> float | None:
+    if not Path(db_path).exists():
+        return None
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2)
+        try:
+            row = conn.execute("SELECT MAX(end_ts) FROM activities").fetchone()
+        finally:
+            conn.close()
+        return time.time() - row[0] if row and row[0] else None
+    except sqlite3.Error:
+        return None
+
+
+def today_active_sec(db_path: Path = DB_PATH) -> float:
+    if not Path(db_path).exists():
+        return 0.0
+    from insights import load_segments              # 函数内导入：insights 导入了本模块
+    start = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    conn = open_db(db_path)
+    try:
+        return sum(min(s.end, time.time()) - max(s.start, start)
+                   for s in load_segments(conn, start) if s.state == "active")
+    finally:
+        conn.close()
+
+
+def autostart_installed() -> bool:
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_KEY) as key:
+            winreg.QueryValueEx(key, AUTOSTART_NAME)
+        return True
+    except OSError:
+        return False
+
+
+def profile_state() -> str:
+    try:
+        import json
+        p = json.loads(Path(__file__).resolve().with_name("profile.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "还没有生成（tracker 运行后每小时检查一次，攒够 3 个有效工作日后生成）"
+    days = (p.get("window") or {}).get("valid_days", 0)
+    if p.get("status") == "ready":
+        return f"已生效（{days} 个有效工作日，置信度 {(p.get('window') or {}).get('confidence', '?')}）"
+    return (f"冷启动中：已有 {days} 个有效工作日（当天专注 ≥1 小时），还差 {max(0, 3 - days)} 天。"
+            "期间 L1、L2、L4 正常工作，L3 心流护卫等画像生效后自动开启")
+
+
+def print_status() -> bool:
+    """打印运行状态，返回「是否在正常记录」。"""
+    from levels import describe_levels, enabled_levels
+    running = is_running()
+    age = last_write_age()
+    healthy = running and age is not None and age <= STALE_AFTER
+    if running:
+        pid = read_pid()
+        print(f"  记录器      ：运行中" + (f"（PID {pid}）" if pid else ""))
+        if age is None:
+            print("  最后写入    ：数据库里还没有记录")
+        elif age <= STALE_AFTER:
+            print(f"  最后写入    ：{age:.0f} 秒前（正常，每 15 秒写一次）")
+        else:
+            print(f"  最后写入    ：{age / 60:.0f} 分钟前  ← 异常：进程在，但没在写。可以 stop 再 start 试试")
+    else:
+        print("  记录器      ：没有运行  ← 运行 python tracker.py start 在后台启动")
+    print(f"  今日已记录  ：{today_active_sec() / 3600:.1f} 小时（活跃窗口）")
+    print(f"  开机自启    ：{'已开启' if autostart_installed() else '未开启（python tracker.py install）'}")
+    print(f"  提醒级别    ：{describe_levels(enabled_levels())}（.env 的 WORKTRAIL_LEVELS 可改）")
+    print(f"  长期画像    ：{profile_state()}")
+    return healthy
+
+
+def cmd_status(args) -> None:
+    print("===== Work Trail 状态 =====")
+    print_status()
+
+
+def cmd_start(args) -> None:
+    if is_running():
+        print("记录器已经在后台运行了。")
+        print_status()
+        return
+    exe = Path(sys.executable)
+    pyw = exe.with_name("pythonw.exe")
+    flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+    subprocess.Popen([str(pyw if pyw.exists() else exe), str(Path(__file__).resolve()), "run"],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     cwd=str(Path(__file__).resolve().parent), creationflags=flags, close_fds=True)
+    if _wait(is_running, 8):
+        print("已在后台静默启动（没有窗口）。关掉这个终端也不影响它。")
+        time.sleep(1.5)
+        print_status()
+    else:
+        print("启动失败：8 秒内没检测到记录器。可以先前台运行 python tracker.py run 看看报错。")
+
+
+def cmd_stop(args) -> None:
+    if not is_running():
+        print("记录器没有在运行。")
+        return
+    kernel32.OpenEventW.restype = wt.HANDLE
+    kernel32.OpenEventW.argtypes = [wt.DWORD, wt.BOOL, wt.LPCWSTR]
+    kernel32.SetEvent.argtypes = [wt.HANDLE]
+    h = kernel32.OpenEventW(EVENT_MODIFY_STATE, False, STOP_EVENT_NAME)
+    if h:
+        kernel32.SetEvent(h)
+        kernel32.CloseHandle(h)
+        if _wait(lambda: not is_running(), 5):
+            print("记录器已停止（最后一段已写完整）。想再开：python tracker.py start")
+            return
+    # 优雅退出没成功（例如老版本记录器没有停止信号）：按 PID 强制结束，先确认它确实是 Python
+    pid = read_pid()
+    handle = kernel32.OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, False, pid) if pid else None
+    if handle:
+        try:
+            if Path(get_exe_path(pid)).name.lower().startswith("python"):
+                kernel32.TerminateProcess.argtypes = [wt.HANDLE, wt.UINT]
+                kernel32.TerminateProcess(handle, 0)
+        finally:
+            kernel32.CloseHandle(handle)
+    if _wait(lambda: not is_running(), 3):
+        print("记录器已停止（强制结束）。想再开：python tracker.py start")
+    else:
+        print("没能停止记录器：请在任务管理器里结束 pythonw.exe。")
+
+
+def cmd_doctor(args) -> None:
+    """新用户的一键自检：在不在跑、大模型通不通、通知能不能弹、现在会不会被防社死拦下。"""
+    from assistant import notify_toast
+    from llm import LLMUnavailable, chat_json, load_env
+    from quiet import quiet_reason
+    load_env()
+    print("===== Work Trail 自检 =====")
+    healthy = print_status()
+
+    if not os.environ.get("DEEPSEEK_API_KEY"):
+        print("  DeepSeek    ：未配置 Key —— 没关系，提醒会用本地模板，任何内容都不会上传")
+    else:
+        t = time.perf_counter()
+        try:
+            chat_json('只输出 json：{"ok": true}', "ping", max_tokens=10)
+            print(f"  DeepSeek    ：连通，耗时 {(time.perf_counter() - t) * 1000:.0f} 毫秒")
+        except LLMUnavailable as exc:
+            print(f"  DeepSeek    ：不通（{exc}）—— 提醒会自动退回本地模板，不影响使用")
+
+    reason = quiet_reason()
+    print(f"  防社死护栏  ：{'此刻会拦下提醒：' + reason if reason else '此刻可以正常提醒'}")
+    if getattr(args, "no_toast", False):
+        return
+    ok = notify_toast("Work Trail 部署成功", "这是一条静音测试通知。以后的提醒都会这样出现在右下角，几秒后自动收起。")
+    if ok:
+        print("  测试通知    ：已发出 → 请看屏幕右下角。"
+              "如果没看到，请检查「设置 → 系统 → 通知」是否允许 Windows PowerShell 发通知、是否开着勿扰")
+    else:
+        print("  测试通知    ：发送失败（PowerShell 被禁用或系统通知不可用）—— 提醒仍会写进 reminders.log")
+    if not healthy:
+        print("\n提示：记录器现在没在正常记录，提醒不会出现。运行 python tracker.py start 启动它。")
 
 
 # ---------------------------------------------------------------------------
@@ -755,8 +1035,14 @@ def main() -> None:
 
     p_inst = sub.add_parser("install", help="开机自启（静默，无窗口）")
     p_inst.set_defaults(func=cmd_install)
-    p_uninst = sub.add_parser("uninstall", help="取消开机自启")
+    p_uninst = sub.add_parser("uninstall", help="停止后台记录器并取消开机自启")
     p_uninst.set_defaults(func=cmd_uninstall)
+    sub.add_parser("start", help="在后台静默启动记录器（不占终端）").set_defaults(func=cmd_start)
+    sub.add_parser("stop", help="停止后台记录器（正常收尾）").set_defaults(func=cmd_stop)
+    sub.add_parser("status", help="看记录器在不在跑、最后写入、今日时长、级别、画像").set_defaults(func=cmd_status)
+    p_doc = sub.add_parser("doctor", help="一键自检：状态 + DeepSeek 连通 + 防社死 + 试弹一条通知")
+    p_doc.add_argument("--no-toast", action="store_true", help="不发测试通知")
+    p_doc.set_defaults(func=cmd_doctor)
 
     p_show = sub.add_parser("show", help="打印时间线")
     p_show.add_argument("--session", type=int, default=None, help="指定会话编号")
