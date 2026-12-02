@@ -42,7 +42,7 @@ from pathlib import Path
 
 from assistant import enforce_length
 from canvas import COMM_APPS, DayReport, analyze, app_name, classify
-from insights import DEEP_FOCUS, FocusBlock, Segment, build_focus_blocks
+from insights import DEEP_FOCUS, FocusBlock, Segment, build_focus_blocks, rows_to_segments
 from llm import LLMUnavailable, chat_json, load_env
 from tracker import DB_PATH, open_db
 
@@ -110,7 +110,7 @@ def load_days(first_day: datetime, n_days: int, db_path: Path = DB_PATH) -> list
             "WHERE end_ts >= ? AND start_ts < ? ORDER BY start_ts", (start, end)).fetchall()
     finally:
         conn.close()
-    segs = [Segment(*r) for r in rows]
+    segs = rows_to_segments(rows)
     days = []
     for i in range(n_days):
         day = first_day + timedelta(days=i)

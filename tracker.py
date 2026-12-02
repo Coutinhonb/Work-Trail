@@ -50,6 +50,10 @@ SUSPEND_GAP = 10.0       # 两次轮询间隔超过该值，视为电脑睡眠�
 MAINTENANCE_INTERVAL = 3600.0  # 每小时检查一次长期画像是否需要重建（只看文件时间戳，几乎零开销）
 RETURN_MIN_AWAY = 300.0   # 空闲/锁屏段至少 5 分钟（加上 5 分钟的空闲判定 ≈ 离开 10 分钟）才算「回归」
 RETURN_COOLDOWN = 900.0   # 两次自动提醒至少间隔 15 分钟，免得反复打扰
+# 锁屏/登录界面的进程。锁屏时前台窗口是它们，必须记成「离开」，否则解锁回来会被当成
+# 「从锁屏窗口切到 VS Code」这种普通切换，回归提醒永远不会触发（2026-12-03 真实数据发现）。
+LOCK_PROCESSES = {"lockapp.exe", "logonui.exe"}
+LOCK_NAME = "[锁屏]"
 MUTEX_NAME = r"Local\WorkTrail.Tracker"
 AUTOSTART_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 AUTOSTART_NAME = "WorkTrail"
@@ -220,6 +224,9 @@ def take_snapshot(idle_threshold: float) -> Snapshot:
             name = f"[未知进程:{pid}]"   # 通常是更高权限进程，拿不到路径
         else:
             name = "[未知进程]"
+        if name.lower() in LOCK_PROCESSES:
+            # 锁屏界面也是一个「前台窗口」，但人并不在：记成离开，不能当成在工作
+            return Snapshot("no_window", LOCK_NAME, "", "", 0)
         return Snapshot("active", name, exe_path, title or "[无标题]", pid)
     except Exception as exc:  # noqa: BLE001  任何底层异常都兜底成「未知」
         return Snapshot("active", "[采集失败]", "", f"{type(exc).__name__}", 0)
@@ -332,9 +339,16 @@ class Tracker:
         self.pending: Snapshot | None = None
         self.pending_since = 0.0
         self.pending_count = 0
+        # 这一轮「离开」从什么时候开始。空闲 → 锁屏 → 空闲 → 睡眠……这些都不是「在工作」，
+        # 要连起来算总离开时长；只要回到正常窗口就清空。
+        self.away_since: float | None = None
 
     # -- 片段开/关 ----------------------------------------------------------
     def _open(self, snap: Snapshot, start: float) -> None:
+        if snap.state == "active":
+            self.away_since = None
+        elif self.away_since is None:
+            self.away_since = start
         cur = self.conn.execute(
             "INSERT INTO activities(session_id, start_ts, end_ts, state, process_name,"
             " exe_path, window_title, pid, title_key) VALUES (?,?,?,?,?,?,?,?,?)",
@@ -365,12 +379,14 @@ class Tracker:
             return
 
         # 电脑睡眠/休眠后醒来：上一段只算到最后一次看到的时刻
+        # 睡眠本身也算离开；醒来后通常先是锁屏，那就等解锁（回到正常窗口）时再算回归
         if now - self.last_seen > SUSPEND_GAP:
-            slept = now - self.last_seen
+            away_start = self.away_since if self.away_since is not None else self.last_seen
             self._close(self.last_seen)
             self.pending = None
+            self.away_since = away_start
             self._open(snap, now)
-            if snap.state == "active" and slept >= RETURN_MIN_AWAY:
+            if snap.state == "active" and now - away_start >= RETURN_MIN_AWAY:
                 self._fire_return(now)
             return
 
@@ -395,8 +411,9 @@ class Tracker:
             needed = TITLE_DEBOUNCE_POLLS if same_app else DEBOUNCE_POLLS
             if self.pending_count >= needed:
                 switch_at = self.pending_since
-                was_away = (self.current.state != "active"
-                            and switch_at - self.current_start >= RETURN_MIN_AWAY)
+                # 看整轮离开有多久，而不是只看最后一小段（锁屏/空闲会交替出现，单段往往不满 5 分钟）
+                was_away = (self.away_since is not None
+                            and switch_at - self.away_since >= RETURN_MIN_AWAY)
                 self._close(switch_at)
                 self._open(self.pending, switch_at)
                 self.last_seen = now   # _open 会把它重置为 switch_at，这里改回当前时刻

@@ -22,7 +22,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from tracker import DB_PATH, open_db
+from tracker import DB_PATH, LOCK_NAME, LOCK_PROCESSES, open_db
 
 INTERRUPT_TOLERANCE = 120.0  # 离开不超过 2 分钟又回来 → 算同一个专注块里的一次打断
 MIN_FOCUS = 60.0             # 净投入 ≥ 1 分钟才算一个有意义的专注块，否则算零碎切换
@@ -153,7 +153,17 @@ def load_segments(conn, since_ts: float) -> list[Segment]:
     rows = conn.execute(
         "SELECT start_ts, end_ts, state, process_name, title_key FROM activities "
         "WHERE end_ts >= ? ORDER BY start_ts", (since_ts,)).fetchall()
-    return [Segment(*r) for r in rows]
+    return rows_to_segments(rows)
+
+
+def rows_to_segments(rows) -> list[Segment]:
+    """数据库行 → Segment。2026-12-03 之前的旧数据里，锁屏界面被记成了「在用 LockApp.exe」，
+    读出来时统一改成离开，日报、画像、助理看到的都是修正后的样子。"""
+    segs = [Segment(*r) for r in rows]
+    for s in segs:
+        if s.state == "active" and s.process.lower() in LOCK_PROCESSES:
+            s.state, s.process, s.title = "no_window", LOCK_NAME, ""
+    return segs
 
 
 # ---------------------------------------------------------------------------

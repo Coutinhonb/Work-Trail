@@ -69,6 +69,47 @@ class TrackerReturnHookTest(unittest.TestCase):
         t.tick()
         self.assertEqual(calls, [clock.t])
 
+    def test_idle_and_lock_screen_alternating_counts_as_one_absence(self):
+        """真实电脑上的样子：空闲半分钟 → 锁屏 4 分钟 → 空闲半分钟 → 锁屏 4 分钟 → 解锁。
+        每一小段都不满 5 分钟，但整轮离开早就够了，解锁那一刻要提醒。"""
+        calls = []
+        lock = Snapshot("no_window", tracker.LOCK_NAME, "", "", 0)
+        drive(open_db(":memory:"),
+              [(900, CODE), (30, IDLE), (240, lock), (30, IDLE), (240, lock), (30, CODE)], calls.append)
+        self.assertEqual(len(calls), 1)
+        self.assertAlmostEqual(calls[0], T0 + 900 + 540)
+
+    def test_wake_into_lock_screen_fires_on_unlock(self):
+        """合盖睡一小时 → 醒来先是锁屏 → 1 分钟后解锁：在解锁那一刻提醒，而不是醒来那一刻。"""
+        calls = []
+        lock = Snapshot("no_window", tracker.LOCK_NAME, "", "", 0)
+        t, clock = drive(open_db(":memory:"), [(60, CODE)], calls.append)
+        clock.t += 3600
+        for snap in [lock] * 60 + [CODE] * 5:
+            t.snapshot_fn = lambda _i, s=snap: s
+            t.tick()
+            clock.t += 1
+        self.assertEqual(len(calls), 1)
+        self.assertAlmostEqual(calls[0], T0 + 60 + 3600 + 60)
+
+    def test_brief_lock_is_not_a_return(self):
+        calls = []
+        lock = Snapshot("no_window", tracker.LOCK_NAME, "", "", 0)
+        drive(open_db(":memory:"), [(900, CODE), (120, lock), (30, CODE)], calls.append)
+        self.assertEqual(calls, [])
+
+    def test_old_lockapp_rows_are_read_as_away(self):
+        """旧数据里锁屏被记成「在用 LockApp.exe」，读库时要还原成离开。"""
+        from insights import load_segments
+        conn = open_db(":memory:")
+        conn.execute("INSERT INTO sessions(started_at, poll_interval) VALUES (?, 1)", (T0,))
+        conn.execute("INSERT INTO activities(session_id, start_ts, end_ts, state, process_name,"
+                     " exe_path, window_title, pid, title_key) VALUES (1,?,?,?,?,?,?,?,?)",
+                     (T0, T0 + 300, "active", "LockApp.exe", "C:\\fake\\LockApp.exe", "Windows 默认锁屏界面", 9,
+                      "Windows 默认锁屏界面"))
+        s = load_segments(conn, T0 - 1)[0]
+        self.assertEqual((s.state, s.process, s.title), ("no_window", tracker.LOCK_NAME, ""))
+
     def test_hook_errors_never_break_recording(self):
         def boom(_at):
             raise RuntimeError("助理坏了")
