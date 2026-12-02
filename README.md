@@ -14,6 +14,25 @@
 
 ---
 
+## 长什么样
+
+> 以下截图全部是**虚构的演示数据**（`python tracker.py ui --demo`、`python assistant.py nudge --demo 3`）。
+
+**提醒**：屏幕右下角一条静音的系统通知，不抢焦点，几秒后自动收进通知中心。
+
+<p align="center">
+  <img src="docs/images/toast.png" alt="Work Trail 的系统通知：心流护卫提醒" width="460">
+</p>
+
+**工作台**：点通知或开始菜单里的"Work Trail"打开，只在本机运行。读档台告诉你这条提醒为什么出现、断点在哪，一键"回到断点"。
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/workbench-dark.png">
+  <img src="docs/images/workbench-light.png" alt="Work Trail 工作台：读档台、今日四格、往期提醒">
+</picture>
+
+---
+
 ## 隐私承诺
 
 隐私是这个项目的第一原则。
