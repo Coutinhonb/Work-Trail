@@ -3,7 +3,7 @@ Phase 3 —— 长期偏好画像（Long-term Profile）：从过去 28 天的�
 
 三个标签，全部由本地统计算出、用固定模板写成文字（可测试、不会编造）：
     1. 黄金专注时段      —— 哪个时间段最稳定地在深度工作
-    2. 打扰源免疫力      —— 谁打断你最多、被它拉走后有多大比例当天没再回来
+    2. 打扰源免疫力      —— 谁打断你最多、被它拉走后有多大比例 15 分钟内回不到任何正事
     3. 项目关联图谱      —— 主力项目，以及做这个项目时常穿插使用哪些软件
 大模型（DeepSeek）每次只写最上面一句「画像总结」，失败就用本地规则，绝不阻塞。
 
@@ -60,6 +60,7 @@ BIN_SEC = 1800              # 黄金时段按半小时分桶
 GOLDEN_HIT_SEC = 15 * 60    # 某天某个半小时里深度工作 ≥ 15 分钟，记为「这天这段在深度工作」
 GOLDEN_HIT_RATE = 0.5       # 一半以上的有效天都如此，才算稳定的黄金时段
 COMPANION_GAP = 30 * 60     # 两段同项目编辑之间 30 分钟内用过的软件，算这个项目的「搭配软件」
+ESCAPE_WINDOW = 15 * 60     # 被分心目标拉走后，15 分钟内回到任何正事 = 抽身成功（和 L2 防漂的 15 分钟同一口径）
 MIN_EXITS = 3               # 被某个软件拉走 ≥ 3 次，才计算它的闭环失败率
 REBUILD_READY_DAYS = 7      # 画像就绪后多久重建一次
 REBUILD_COLLECTING_DAYS = 1 # 采集中每天检查一次，凑够天数就尽快出画像
@@ -193,7 +194,7 @@ def golden_text(g: dict | None) -> str:
 # ---------------------------------------------------------------------------
 def interrupters(valid: list[DayData]) -> list[dict]:
     """每个打扰源：平均每天打断几次；以及「从投入 ≥10 分钟的任务里被它拉走」后，
-    这件事当天再也没回来（成了遗留断点）的比例 —— 闭环失败率。"""
+    15 分钟内回不到任何正事的比例 —— 闭环失败率（见 escaped）。"""
     """2026-12-03 起：打扰源不只是沟通软件，也包括视频/社交网站（distractions.target，
     比如 Edge 里的「哔哩哔哩」单独算，不会和在 Edge 里干的正事混在一起）；
     并且每个目标都算免疫力，不再只算前 3 名（分级提醒 L2 的豁免、L3 的「死穴」都要查它）。"""
@@ -218,13 +219,15 @@ def interrupters(valid: list[DayData]) -> list[dict]:
                 continue
             if i + 2 < len(blocks):
                 counts[t] += 1
-            # 闭环：从投入 ≥10 分钟的正事里被它拉走，这件事当天还回没回来
+            # 能不能抽身：从投入 ≥10 分钟的正事里被它拉走后，15 分钟内回没回到「任何」正事
             key = classify(b)[0]
             if by_key[key].active_sec < DEEP_FOCUS:
                 continue
+            verdict = escaped(blocks, i + 1)
+            if verdict is None:
+                continue                         # 聊完直接离开了电脑 / 当天数据到头了：不算样本
             exits[t] += 1
-            if not any(classify(x)[0] == key for x in blocks[i + 2:] if x.state == "active"):
-                fails[t] += 1
+            fails[t] += not verdict
     result = []
     for src, n in counts.most_common():
         rate = fails[src] / exits[src] if exits[src] >= MIN_EXITS else None
@@ -232,6 +235,21 @@ def interrupters(valid: list[DayData]) -> list[dict]:
                        "fail_rate": None if rate is None else round(rate, 2),
                        "immunity": immunity(rate)})
     return result
+
+
+def escaped(blocks: list, j: int, window: float = ESCAPE_WINDOW) -> bool | None:
+    """blocks[j] 是被拉进去的分心目标。之后 window 秒内回到任何正事（非分心目标的专注块）→ True；
+    一直泡在分心目标/零碎窗口里 → False；还没分出结果就离开了电脑或数据到头了 → None（不算样本）。
+    2026-12-03 起替代「这件事当天还回没回来」：那种算法会把「做完了，顺手回个消息，接着做别的」也算成失败。"""
+    t0 = blocks[j].start
+    for x in blocks[j + 1:]:
+        if x.start - t0 > window:
+            return False
+        if x.state != "active":
+            return None
+        if x.is_focus and not distraction_target(x.process, x.title):
+            return True
+    return None
 
 
 def immunity(rate: float | None) -> str:
@@ -246,7 +264,7 @@ def interrupters_text(items: list[dict]) -> str:
     top = items[0]
     text = f"最大打扰源是{top['app']}，平均每天打断 {top['per_day']:g} 次"
     if top["fail_rate"] is not None:
-        text += (f"；被它从投入的任务里拉走后，{top['fail_rate']:.0%} 当天没再回来"
+        text += (f"；被它从投入的任务里拉走后，{top['fail_rate']:.0%} 的情况 15 分钟内没回到正事"
                  f"（免疫力{top['immunity']}）")
     text += "。"
     if len(items) > 1:
@@ -345,7 +363,7 @@ def summary_payload(tags: dict, n_valid: int) -> dict:
         "时段": f"{g['start']}-{g['end']}", "命中率": f"{g['hit_rate']:.0%}",
         "占深度工作比例": f"{g['share_of_deep']:.0%}"}
     payload["打扰源"] = [{"软件": x["app"], "每天打断_次": x["per_day"],
-                       "被拉走后当天没回来的比例": None if x["fail_rate"] is None else f"{x['fail_rate']:.0%}"}
+                       "被拉走后15分钟内没回到正事的比例": None if x["fail_rate"] is None else f"{x['fail_rate']:.0%}"}
                       for x in tags["interrupters"]["evidence"]]
     payload["主力项目"] = [{"项目": p["name"], "投入_小时": p["hours"],
                         "常搭配软件": [c["app"] for c in p["companions"]]}
@@ -499,7 +517,7 @@ DEMO_DAYS = 21
 def demo_workday(day: datetime, rng: random.Random) -> list[Segment]:
     """虚构的一个工作日，规律是固定的、细节每天随机：
     09:00 零碎热身 → 09:30–11:30 在 atlas-app 里深度编码（穿插查文档）→ 午饭 →
-    下午在 billing-api 上被微信反复拉走，好几件事做到一半就没再回去。
+    下午在 billing-api 上被微信反复拉走，一半的时候顺着滑进微博，十几分钟回不到正事上。
     约五分之一的日子上午 10 点有个会，打乱了黄金时段。"""
     segs: list[Segment] = []
     t = day.replace(hour=9, minute=rng.randint(0, 3)).timestamp()
@@ -547,6 +565,8 @@ def demo_workday(day: datetime, rng: random.Random) -> list[Segment]:
     for k, idx in enumerate(order):
         code(files[idx], "billing-api", 7 + rng.randint(0, 2))
         add(4 + rng.randint(0, 2), "Weixin.exe", rng.choice(["项目群", "李四", "王五"]))
+        if k % 2 == 1:                                            # 一半的时候从微信滑进微博，15 分钟都没抽身
+            add(12 + rng.randint(0, 3), "msedge.exe", "热搜 - 微博 - Microsoft Edge")
         if k == 3:
             add(3, "msedge.exe", "SQL 窗口函数 - Microsoft Edge")
     add(15, "EXCEL.EXE", "排期表.xlsx - Excel")
@@ -588,7 +608,7 @@ def render_profile(p: dict | None) -> str:
             for x in tag.get("evidence") or []:
                 rate = "—" if x["fail_rate"] is None else f"{x['fail_rate']:.0%}"
                 lines.append(f"  - {x['app']}：每天 {x['per_day']:g} 次 · 被拉走 {x['exits']} 次 · "
-                             f"没回来 {rate} · 免疫力 {x['immunity']}")
+                             f"15分钟内没回到正事 {rate} · 免疫力 {x['immunity']}")
         lines.append("")
     lines.append("> 想修正某个标签：编辑 profile.json，改写它的 \"text\" 并把 \"locked\" 设为 true。")
     return "\n".join(lines)

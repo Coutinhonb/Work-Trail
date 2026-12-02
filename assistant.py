@@ -54,6 +54,7 @@ AWAY_THRESHOLD = 300.0         # 离开断点至少 5 分钟才算「回归事�
 PROFILE_PATH = Path(__file__).resolve().with_name("profile.json")
 PROFILE_MAX_AGE_DAYS = 30      # 画像超过 30 天没更新（tracker 很久没跑）就不再信它
 GOLDEN_MIN_LEFT = 10           # 黄金时段只剩不到 10 分钟，就不值得「护卫」了
+SESSION_BREAK = 5 * 60         # 连续工作段：在分心目标里待满 5 分钟，这一段就算断了
 BREAKPOINT_MAX_AGE = 90 * 60   # 断点必须在「离开」前 90 分钟内还在做；更早的事不再硬拽回去
 # 沟通软件、视频/社交网站（名单见 distractions.py）再久也不算「值得找回的工作」：
 # 回来提醒「接着聊微信」「接着刷视频」就翻车了。普通网页不排除。
@@ -92,17 +93,58 @@ def left_at(blocks: list[FocusBlock]) -> float:
     return t
 
 
-def find_return_breakpoint(blocks: list[FocusBlock]) -> tuple[FocusBlock, int] | None:
-    """回归提醒用的断点（和 recall 用的 find_breakpoint 不同）：
+def work_session(blocks: list[FocusBlock], oldest: float) -> tuple[FocusBlock, int, list[FocusBlock]] | None:
+    """离开前那一整段「连续做正事」：从离开那一刻往回走，跨过不同窗口（改不同文件、查不同网页）都算同一段；
+    碰到离开电脑、或在分心目标里待了 ≥5 分钟（SESSION_BREAK），这一段就到头了。
+    离开前那点分心（回了几分钟微信再走）不算中断，直接跳过。
+    整段正事累计 ≥10 分钟才算数。返回（代表这一段的块, 它的下标, 这一段里的其他窗口）。
+    代表块 = 最后在做的那件事（≥1 分钟），时长和起点换成整段的。"""
+    members: list[tuple[int, FocusBlock]] = []
+    for i in range(len(blocks) - 2, -1, -1):          # 最后一块是「现在」
+        b = blocks[i]
+        if b.end < oldest:
+            break
+        if b.state != "active":
+            if members:
+                break                                  # 再往前是上一次离开之前的事了
+            continue
+        if is_distraction(b):
+            if members and b.end - b.start >= SESSION_BREAK:
+                break
+            continue
+        members.append((i, b))
+    total = sum(b.active_sec for _, b in members)
+    if total < DEEP_FOCUS:
+        return None
+    pick_i, pick = next(((i, b) for i, b in members if b.is_focus), members[0])
+    merged = replace(pick, start=members[-1][1].start, active_sec=total,
+                     interruptions=[s for _, b in members for s in b.interruptions])
+    others, seen = [], {pick.key}
+    for _, b in members:                               # 由近到远，去重
+        if b.is_focus and b.key not in seen:
+            seen.add(b.key)
+            others.append(b)
+    return merged, pick_i, others[:3][::-1]
+
+
+def find_return_breakpoint(blocks: list[FocusBlock]) -> tuple[FocusBlock, int, list[FocusBlock]] | None:
+    """回归提醒用的断点（和 recall 用的 find_breakpoint 不同）。L1 回归提醒、L2–L4 分级提醒都用它。
+    第一步看「离开前连续做正事的那一整段」（work_session，2026-12-03）：
+      在 VS Code 里轮流改 5 个文件、每个 6 分钟，或查 6 个网页、每个 5 分钟 —— 单个窗口都不满 10 分钟，
+      但这确实是 30 分钟的正事，必须算。
+    第二步（整段不够、或中间被长时间分心打断）退回按单个任务累计：
     从离开那一刻往回看，找最近一件「累计投入 ≥10 分钟」的正经工作。
       - 离开前刚好又回到了它（写代码 → 查资料 → 回代码写 3 分钟 → 去吃饭），它就是断点，
         时长按回看窗口里的累计算，不能因为「已经接上了」就闭嘴；
       - 沟通软件、视频网站再久也跳过，继续往前找（写代码 → 微信 12 分钟 → 吃饭：提醒写代码）；
       - 断点最后一次出现必须在离开前 90 分钟内，更早的事不硬拽回去。
-    返回（合并了累计时长的断点块，它最后一次出现的下标）。"""
+    返回（合并了累计时长的断点块，它最后一次出现的下标，同一段工作里的其他窗口）。"""
     if not blocks:
         return None
     oldest = left_at(blocks) - BREAKPOINT_MAX_AGE
+    session = work_session(blocks, oldest)
+    if session is not None:
+        return session
     seen = set()
     for i in range(len(blocks) - 2, -1, -1):          # 最后一块是「现在」
         b = blocks[i]
@@ -116,7 +158,7 @@ def find_return_breakpoint(blocks: list[FocusBlock]) -> tuple[FocusBlock, int] |
         if total >= DEEP_FOCUS:
             merged = replace(b, start=same[0].start, active_sec=total,
                              interruptions=[s for x in same for s in x.interruptions])
-            return merged, i
+            return merged, i, []
     return None
 
 
@@ -125,11 +167,12 @@ def detect_return_event(blocks: list[FocusBlock], now: float) -> ReturnEvent | N
     found = find_return_breakpoint(blocks)
     if found is None:
         return None
-    bp, i = found
+    bp, i, session = found
     away = now - bp.end
     if away < AWAY_THRESHOLD:
         return None
-    before = [b for b in blocks[:i] if b.is_focus and b.key != bp.key][-2:]
+    # 同一段连续工作里的其他窗口（改过的其他文件、查过的网页）优先；没有再取断点之前的专注块
+    before = session or [b for b in blocks[:i] if b.is_focus and b.key != bp.key][-2:]
     after = [b for b in blocks[i + 1:] if b.is_focus or b.state != "active"]
     return ReturnEvent(bp, before, after, away, blocks[i + 1] if i + 1 < len(blocks) else None)
 
@@ -156,7 +199,7 @@ class Guard:
     golden_span: str | None = None     # 「09:30-11:30」：现在正处在这个黄金时段里
     golden_left_min: int = 0           # 黄金时段还剩多少分钟
     weak_app: str | None = None        # 把你从断点拉走的、你免疫力低的软件
-    weak_fail_rate: float = 0.0        # 被它拉走后当天没回来的比例
+    weak_fail_rate: float = 0.0        # 被它拉走后 15 分钟内没回到正事的比例
     reasons: list[str] = field(default_factory=list)
 
     @property
@@ -214,7 +257,7 @@ def guard_info(g: Guard) -> dict:
                                 f"还剩约 {g.golden_left_min} 分钟")
     if g.weak_app:
         info["把用户从断点拉走的软件"] = (f"{g.weak_app}：用户对它免疫力低，被它拉走后 "
-                                    f"{g.weak_fail_rate:.0%} 的情况当天没再回到原任务")
+                                    f"{g.weak_fail_rate:.0%} 的情况 15 分钟内没回到正事")
     return info
 
 
@@ -487,7 +530,7 @@ def auto_remind(at: float, offline: bool = False, db_path: Path = DB_PATH,
     自动模式比手动 now 更严格：只为 ≥10 分钟的深度工作出声，零碎的小事不值得主动打扰。"""
     blocks = load_blocks_before(at, db_path)
     ev = detect_return_event(blocks, at)
-    if ev is None or not ev.breakpoint.is_deep:
+    if ev is None:
         return None
     guard = guard_for(ev, load_profile(profile_path, at), at)
     result = decide(ev, offline, guard)
@@ -548,7 +591,7 @@ def nudge_message(p: dict, offline: bool = False) -> tuple[str, str]:
            "这段时间主要在": [{"去处": n, "分钟": m} for n, m in p.get("where") or []]}
     if p.get("level") == 3:
         ctx["护卫理由"] = {"当前所在": p.get("target"), "已停留_分钟": p.get("stay_min"),
-                       "被它拉走后当天没回来的比例": p.get("fail_rate"),
+                       "被它拉走后15分钟内没回到正事的比例": p.get("fail_rate"),
                        "黄金时段": p.get("golden"), "黄金时段还剩_分钟": p.get("golden_left_min")}
     try:
         data = chat_json(NUDGE_PROMPT, "上下文（JSON）：\n" + json.dumps(ctx, ensure_ascii=False, indent=2),

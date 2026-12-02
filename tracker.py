@@ -49,7 +49,9 @@ FLUSH_INTERVAL = 15.0    # 当前窗口每隔多少秒把结束时间写回数�
 IDLE_THRESHOLD = 300.0   # 键鼠无操作超过多少秒视为「空闲/走神」
 SUSPEND_GAP = 10.0       # 两次轮询间隔超过该值，视为电脑睡眠过，切断当前片段
 MAINTENANCE_INTERVAL = 3600.0  # 每小时检查一次长期画像是否需要重建（只看文件时间戳，几乎零开销）
-RETURN_MIN_AWAY = 300.0   # 空闲/锁屏段至少 5 分钟（加上 5 分钟的空闲判定 ≈ 离开 10 分钟）才算「回归」
+RETURN_MIN_AWAY = 600.0   # 离开（空闲/锁屏/睡眠，空闲起点已回溯到最后一次操作）满 10 分钟，回来才算「回归」
+CHILD_TIMEOUT = 180.0     # 助理子进程最多给 3 分钟（大模型 + 通知正常 1～3 秒），超时强制结束
+PASSIVE_MAX = 1800.0      # 没锁屏、回来还是原窗口、不到 30 分钟 → 视为「在看没动手」，不算离开（见 _just_watching）
 RETURN_COOLDOWN = 900.0   # 两次提醒（所有级别共用）至少间隔 15 分钟，免得反复打扰
 GUARD_INTERVAL = 60.0     # L2–L4 分级提醒每 60 秒检查一次（切换窗口时也会检查），见 levels.py
 # 锁屏/登录界面的进程。锁屏时前台窗口是它们，必须记成「离开」，否则解锁回来会被当成
@@ -125,6 +127,7 @@ class Snapshot:
     window_title: str     # 原始标题
     pid: int
     title_key: str = ""   # 清洗后的核心标题（见 title_rules.py）
+    idle_sec: float = 0.0  # 空闲快照：判定空闲时，距最后一次键鼠操作已经过了多少秒（用来把空闲起点往回挪）
 
     def __post_init__(self):
         if not self.title_key:
@@ -205,8 +208,9 @@ def get_idle_seconds() -> float:
 
 def take_snapshot(idle_threshold: float) -> Snapshot:
     try:
-        if get_idle_seconds() >= idle_threshold:
-            return Snapshot("idle", "[空闲]", "", "", 0)
+        idle = get_idle_seconds()
+        if idle >= idle_threshold:
+            return Snapshot("idle", "[空闲]", "", "", 0, idle_sec=idle)
 
         hwnd = user32.GetForegroundWindow()
         if not hwnd:
@@ -351,13 +355,23 @@ class Tracker:
         # 这一轮「离开」从什么时候开始。空闲 → 锁屏 → 空闲 → 睡眠……这些都不是「在工作」，
         # 要连起来算总离开时长；只要回到正常窗口就清空。
         self.away_since: float | None = None
+        self.away_locked = False                       # 这一轮离开里有没有锁屏/睡眠
+        self.away_from_key: tuple | None = None        # 离开前最后那个窗口
+        self.last_active_key: tuple | None = None
 
     # -- 片段开/关 ----------------------------------------------------------
     def _open(self, snap: Snapshot, start: float) -> None:
         if snap.state == "active":
             self.away_since = None
-        elif self.away_since is None:
-            self.away_since = start
+            self.away_locked = False
+            self.last_active_key = snap.key
+        else:
+            if self.away_since is None:
+                self.away_since = start
+                self.away_from_key = self.last_active_key   # 离开前最后那个窗口
+                self.away_locked = False
+            if snap.state == "no_window":
+                self.away_locked = True                     # 锁屏 / 没有前台窗口：人确实走了
         cur = self.conn.execute(
             "INSERT INTO activities(session_id, start_ts, end_ts, state, process_name,"
             " exe_path, window_title, pid, title_key) VALUES (?,?,?,?,?,?,?,?,?)",
@@ -412,10 +426,13 @@ class Tracker:
         # 电脑睡眠/休眠后醒来：上一段只算到最后一次看到的时刻
         # 睡眠本身也算离开；醒来后通常先是锁屏，那就等解锁（回到正常窗口）时再算回归
         if now - self.last_seen > SUSPEND_GAP:
+            if self.away_since is None:
+                self.away_from_key = self.last_active_key
             away_start = self.away_since if self.away_since is not None else self.last_seen
             self._close(self.last_seen)
             self.pending = None
             self.away_since = away_start
+            self.away_locked = True                         # 睡过觉：人确实走了
             self._open(snap, now)
             if snap.state == "active" and now - away_start >= RETURN_MIN_AWAY:
                 self._fire_return(now)
@@ -442,9 +459,14 @@ class Tracker:
             needed = TITLE_DEBOUNCE_POLLS if same_app else DEBOUNCE_POLLS
             if self.pending_count >= needed:
                 switch_at = self.pending_since
+                if self.pending.state == "idle" and self.pending.idle_sec:
+                    # 键鼠停了 5 分钟才判定为空闲，但人其实是 5 分钟前走的：空闲起点挪回最后一次操作的时刻，
+                    # 那 5 分钟不再算在上一个窗口头上（否则 8 分钟的事会被记成 13 分钟的「深度工作」）
+                    switch_at = max(self.current_start, self.pending_since - self.pending.idle_sec)
                 # 看整轮离开有多久，而不是只看最后一小段（锁屏/空闲会交替出现，单段往往不满 5 分钟）
                 was_away = (self.away_since is not None
-                            and switch_at - self.away_since >= RETURN_MIN_AWAY)
+                            and switch_at - self.away_since >= RETURN_MIN_AWAY
+                            and not self._just_watching(switch_at))
                 self._close(switch_at)
                 self._open(self.pending, switch_at)
                 self.last_seen = now   # _open 会把它重置为 switch_at，这里改回当前时刻
@@ -458,6 +480,14 @@ class Tracker:
                               (self.last_seen, self.current_row))
             self.conn.commit()
             self.last_flush = now
+
+    def _just_watching(self, back_at: float) -> bool:
+        """「只看不动手」不算离开：读长文档、看教程时手很久没碰键鼠，看起来像离开了，其实人一直在。
+        判定：这一轮「离开」期间没锁屏、没睡眠，回来的还是离开前那个窗口，并且不到 30 分钟。
+        超过 30 分钟（吃完饭回来、屏幕停在原处）照常算回归。"""
+        return (not self.away_locked and self.pending is not None
+                and self.pending.key == self.away_from_key
+                and back_at - self.away_since < PASSIVE_MAX)
 
     def _fire_return(self, at: float) -> None:
         """回归事件：离开（空闲/锁屏/睡眠）够久后，第一次确认回到了活跃窗口。
@@ -599,7 +629,14 @@ class Notifier:
             return False
         code = getattr(self.child, "poll", lambda: 0)()
         if code is None:
-            return True
+            if self.clock() - self.child_at < CHILD_TIMEOUT:
+                return True
+            # 子进程卡住了（比如网络挂起）：不能让它永远占着「正在说话」，否则之后所有提醒都会哑火
+            try:
+                self.child.kill()
+            except Exception:  # noqa: BLE001
+                pass
+            code = -1                                  # 当作没出声，不占冷却
         if code == 0:
             self.spoke_at = self.child_at
         self.child = None

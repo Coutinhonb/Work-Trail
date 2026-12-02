@@ -175,5 +175,15 @@ class SwitchTest(unittest.TestCase):
         self.assertEqual(rows, 2)                            # 判定器出错，记录照常
 
 
+
+class PruneTest(unittest.TestCase):
+    def test_old_records_are_dropped(self):
+        s = Sim()
+        s.g.fired[(("active", "a", "b"), T0)] = T0
+        s.g.fused[("active", "a", "b")] = T0
+        s.g.archived.add((("active", "a", "b"), T0))
+        s.g.check(T0 + 2 * 86400, (T0 + 2 * 86400, T0 + 2 * 86400, "active", *CODE))
+        self.assertEqual((s.g.fired, s.g.fused, s.g.archived), ({}, {}, set()))
+
 if __name__ == "__main__":
     unittest.main()

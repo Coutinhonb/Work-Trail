@@ -50,6 +50,7 @@ L4_TRIPS = 3                 # L4①：同一件正事被打断 ≥3 次
 L4_TRIP_MIN = 60.0           # L4①：每次打断 ≥1 分钟才算（瞄一眼马上回来的不算，否则会骚扰最自律的人）
 L4_GIVEUP = 15 * 60          # L4②：提醒后又过 15 分钟还没回去
 MUTE = 60 * 60               # L4：静音 60 分钟
+KEEP_STATE = 24 * 3600       # 提醒记录只留一天
 
 
 def enabled_levels(raw: str | None = None) -> frozenset[int]:
@@ -138,6 +139,7 @@ class Guardian:
         """current = 当前窗口（开始时刻, now, 状态, 进程, 核心标题）。"""
         if current is None or current[2] != "active" or not (self.levels & {2, 3, 4}):
             return None
+        self._prune(now)
         cur = Segment(*current)
         recent = self._since_last_away() + [cur]
         profile = self.profile(now)
@@ -251,6 +253,13 @@ class Guardian:
             self.log_fn(f"{datetime.fromtimestamp(now):%Y-%m-%d %H:%M} | L4 熔断（冷却中，未发通知） | "
                         f"「{cur.title}」40 分钟内被打断 {trips} 次：静音 60 分钟")
         return "L4a"
+
+    def _prune(self, now: float) -> None:
+        """「提醒过 / 归档 / 熔断过」的记录只留一天：断点 90 分钟就过期了，留着只会让长期不关机的进程越来越占内存。"""
+        old = now - KEEP_STATE
+        self.fired = {k: t for k, t in self.fired.items() if t >= old}
+        self.fused = {k: t for k, t in self.fused.items() if t >= old}
+        self.archived = {ep for ep in self.archived if ep[1] >= old}
 
     def _since_last_away(self) -> list[Segment]:
         """只看最近一次离开电脑之后的片段：离开再回来是 L1 的事，L2–L4 只管「人在电脑前」。"""

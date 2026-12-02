@@ -47,9 +47,28 @@ def drive(conn, script, on_return, start=T0):
 class TrackerReturnHookTest(unittest.TestCase):
     def test_long_idle_then_active_fires_once(self):
         calls = []
-        drive(open_db(":memory:"), [(60, CODE), (600, IDLE), (30, CODE)], calls.append)
+        drive(open_db(":memory:"), [(60, CODE), (600, IDLE), (30, WX)], calls.append)
         self.assertEqual(len(calls), 1)
         self.assertAlmostEqual(calls[0], T0 + 660)          # 回到键盘的那一秒（防抖前的第一次）
+
+    def test_reading_without_touching_is_not_away(self):
+        """方案 A：读文档 20 分钟没碰键鼠，没锁屏，回来还是这个窗口 → 人一直在，不提醒。"""
+        calls = []
+        drive(open_db(":memory:"), [(900, CODE), (1200, IDLE), (30, CODE)], calls.append)
+        self.assertEqual(calls, [])
+
+    def test_same_window_after_30_minutes_still_reminds(self):
+        """吃完饭回来，屏幕停在原处（没锁屏）：超过 30 分钟照常提醒。"""
+        calls = []
+        drive(open_db(":memory:"), [(900, CODE), (1900, IDLE), (30, CODE)], calls.append)
+        self.assertEqual(len(calls), 1)
+
+    def test_same_window_after_lock_still_reminds(self):
+        """锁过屏 = 人确实走了：就算回来还是原窗口、只走了 12 分钟，也提醒。"""
+        calls = []
+        lock = Snapshot("no_window", tracker.LOCK_NAME, "", "", 0)
+        drive(open_db(":memory:"), [(900, CODE), (60, IDLE), (660, lock), (30, CODE)], calls.append)
+        self.assertEqual(len(calls), 1)
 
     def test_short_idle_stays_silent(self):
         calls = []
@@ -74,10 +93,21 @@ class TrackerReturnHookTest(unittest.TestCase):
         每一小段都不满 5 分钟，但整轮离开早就够了，解锁那一刻要提醒。"""
         calls = []
         lock = Snapshot("no_window", tracker.LOCK_NAME, "", "", 0)
+        idle = Snapshot("idle", "[空闲]", "", "", 0, idle_sec=300)    # 真实情况：判定空闲时已经停了 5 分钟
         drive(open_db(":memory:"),
-              [(900, CODE), (30, IDLE), (240, lock), (30, IDLE), (240, lock), (30, CODE)], calls.append)
+              [(900, CODE), (30, idle), (240, lock), (30, idle), (240, lock), (30, CODE)], calls.append)
         self.assertEqual(len(calls), 1)
         self.assertAlmostEqual(calls[0], T0 + 900 + 540)
+
+    def test_idle_start_is_backdated_to_last_input(self):
+        """键鼠停了 5 分钟才判定为空闲：那 5 分钟要还给「离开」，不能算在 VS Code 头上。"""
+        idle = Snapshot("idle", "[空闲]", "", "", 0, idle_sec=300)
+        t, _ = drive(open_db(":memory:"), [(900, CODE), (60, idle), (5, CODE)], lambda at: None)
+        rows = t.conn.execute("SELECT state, start_ts, end_ts FROM activities ORDER BY id").fetchall()
+        self.assertEqual(rows[0][0], "active")
+        self.assertAlmostEqual(rows[0][2] - rows[0][1], 600)     # 900 秒里最后 300 秒其实人已经走了
+        self.assertEqual(rows[1][0], "idle")
+        self.assertAlmostEqual(rows[1][1], T0 + 600)
 
     def test_wake_into_lock_screen_fires_on_unlock(self):
         """合盖睡一小时 → 醒来先是锁屏 → 1 分钟后解锁：在解锁那一刻提醒，而不是醒来那一刻。"""
@@ -135,7 +165,7 @@ class CooldownTest(unittest.TestCase):
             return Child()
         hook = make_return_hook(spawn, cooldown=900, clock=clock)
         hook(1.0)
-        clock.t = 2000
+        clock.t = 100
         hook(2.0)                                          # 上一个助理还在说话 → 不再起新的
         self.assertEqual(spawned, [1.0])
         Child.running = False
