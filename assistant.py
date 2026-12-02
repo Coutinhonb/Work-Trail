@@ -40,12 +40,11 @@ import subprocess
 import sys
 import time
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 
-from insights import (FocusBlock, Segment, build_focus_blocks, find_breakpoint,
-                      load_segments)
+from insights import (DEEP_FOCUS, FocusBlock, Segment, build_focus_blocks, load_segments)
 from llm import LLMUnavailable, chat_json, load_env
 from tracker import DB_PATH, open_db
 
@@ -54,6 +53,12 @@ AWAY_THRESHOLD = 300.0         # 离开断点至少 5 分钟才算「回归事�
 PROFILE_PATH = Path(__file__).resolve().with_name("profile.json")
 PROFILE_MAX_AGE_DAYS = 30      # 画像超过 30 天没更新（tracker 很久没跑）就不再信它
 GOLDEN_MIN_LEFT = 10           # 黄金时段只剩不到 10 分钟，就不值得「护卫」了
+BREAKPOINT_MAX_AGE = 90 * 60   # 断点必须在「离开」前 90 分钟内还在做；更早的事不再硬拽回去
+# 这些窗口再久也不算「值得找回的工作」：回来提醒「接着聊微信」「接着刷视频」就翻车了。
+# 沟通软件见 canvas.COMM_APPS；视频/社交网站靠浏览器标题里的关键词识别（只认很明确的站点，普通网页不排除）。
+DISTRACTION_KEYWORDS = ("哔哩哔哩", "bilibili", "抖音", "douyin", "快手", "微博", "weibo", "小红书",
+                        "youtube", "爱奇艺", "优酷", "腾讯视频", "芒果tv", "斗鱼", "虎牙", "直播间")
+EXIT_SPOKE, EXIT_SILENT = 0, 10   # auto 子进程的退出码：tracker 据此判断这次算不算一次打扰（冷却）
 
 # 标题里只有这些泛泛的词时，几乎猜不出在干什么（本地兜底判断用）
 VAGUE_TITLES = {"", "[无标题]", "新标签页", "new tab", "微信", "qq", "桌面", "program manager",
@@ -72,16 +77,64 @@ class ReturnEvent:
     cut_by: FocusBlock | None = None   # 紧跟在断点后面的那一块：是谁把你从断点拉走的
 
 
+def is_distraction(b: FocusBlock) -> bool:
+    """沟通软件、视频/社交网站：不能当成「值得找回的断点」。"""
+    from canvas import COMM_APPS        # 函数内导入：canvas 在顶部导入了本模块
+    if Path(b.process).stem.lower() in COMM_APPS:
+        return True
+    title = b.title.lower()
+    return any(k in title for k in DISTRACTION_KEYWORDS)
+
+
+def left_at(blocks: list[FocusBlock]) -> float:
+    """这一轮离开是从什么时候开始的：末尾连续的空闲/锁屏块里最早的那个起点。
+    末尾不是离开（手动 now 命令时最后一块是正在敲命令的终端），就取最后一块的起点。"""
+    t = blocks[-1].start
+    for b in reversed(blocks):
+        if b.state == "active":
+            break
+        t = b.start
+    return t
+
+
+def find_return_breakpoint(blocks: list[FocusBlock]) -> tuple[FocusBlock, int] | None:
+    """回归提醒用的断点（和 recall 用的 find_breakpoint 不同）：
+    从离开那一刻往回看，找最近一件「累计投入 ≥10 分钟」的正经工作。
+      - 离开前刚好又回到了它（写代码 → 查资料 → 回代码写 3 分钟 → 去吃饭），它就是断点，
+        时长按回看窗口里的累计算，不能因为「已经接上了」就闭嘴；
+      - 沟通软件、视频网站再久也跳过，继续往前找（写代码 → 微信 12 分钟 → 吃饭：提醒写代码）；
+      - 断点最后一次出现必须在离开前 90 分钟内，更早的事不硬拽回去。
+    返回（合并了累计时长的断点块，它最后一次出现的下标）。"""
+    if not blocks:
+        return None
+    oldest = left_at(blocks) - BREAKPOINT_MAX_AGE
+    seen = set()
+    for i in range(len(blocks) - 2, -1, -1):          # 最后一块是「现在」
+        b = blocks[i]
+        if b.end < oldest:
+            break
+        if b.state != "active" or b.key in seen or is_distraction(b):
+            continue
+        seen.add(b.key)
+        same = [x for x in blocks[:i + 1] if x.key == b.key and x.end >= oldest]   # 只累计 90 分钟内的
+        total = sum(x.active_sec for x in same)
+        if total >= DEEP_FOCUS:
+            merged = replace(b, start=same[0].start, active_sec=total,
+                             interruptions=[s for x in same for s in x.interruptions])
+            return merged, i
+    return None
+
+
 def detect_return_event(blocks: list[FocusBlock], now: float) -> ReturnEvent | None:
     """在「重新开始敲键盘」的那一刻调用。有值得找回的断点、且离开够久才返回事件。"""
-    bp = find_breakpoint(blocks)
-    if bp is None:
+    found = find_return_breakpoint(blocks)
+    if found is None:
         return None
+    bp, i = found
     away = now - bp.end
     if away < AWAY_THRESHOLD:
         return None
-    i = blocks.index(bp)
-    before = [b for b in blocks[:i] if b.is_focus][-2:]
+    before = [b for b in blocks[:i] if b.is_focus and b.key != bp.key][-2:]
     after = [b for b in blocks[i + 1:] if b.is_focus or b.state != "active"]
     return ReturnEvent(bp, before, after, away, blocks[i + 1] if i + 1 < len(blocks) else None)
 
@@ -552,9 +605,9 @@ def main() -> None:
               "发送失败：可能 PowerShell 被禁用，或系统通知被关闭（设置 → 系统 → 通知）。")
         return
     if args.cmd == "auto":
-        if DB_PATH.exists():
-            auto_remind(args.at, args.offline, notify=not args.no_notify)
-        return
+        spoke = DB_PATH.exists() and auto_remind(args.at, args.offline, notify=not args.no_notify)
+        # 退出码告诉 tracker 这次有没有真的出声：没出声不占冷却额度（tracker 用非阻塞的 poll() 读）
+        sys.exit(EXIT_SPOKE if spoke else EXIT_SILENT)
 
     now = time.time()
     if args.cmd == "demo":

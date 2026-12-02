@@ -539,16 +539,23 @@ def spawn_assistant(at: float):
 def make_return_hook(spawn: Callable[[float], object] = spawn_assistant,
                      cooldown: float = RETURN_COOLDOWN,
                      clock: Callable[[], float] = time.monotonic) -> Callable[[float], None]:
-    """回归事件 → 后台起助理。冷却期内、或上一个助理还没说完，就不再起新的。"""
-    state = {"child": None, "last": None}
+    """回归事件 → 后台起助理。冷却期内、或上一个助理还没说完，就不再起新的。
+    冷却只从「真的出声了」的那一次算起：子进程退出码为 0 才算（见 assistant.EXIT_SPOKE），
+    判断完全没出声的那次不占额度。读退出码用非阻塞的 poll()，绝不等待子进程，主循环不会被卡住。"""
+    state = {"child": None, "child_at": None, "spoke_at": None}
 
     def on_return(at: float) -> None:
         child = state["child"]
-        if child is not None and getattr(child, "poll", lambda: 0)() is None:
+        if child is not None:
+            code = getattr(child, "poll", lambda: 0)()
+            if code is None:
+                return                                 # 上一个助理还没说完
+            if code == 0:
+                state["spoke_at"] = state["child_at"]
+            state["child"] = None
+        if state["spoke_at"] is not None and clock() - state["spoke_at"] < cooldown:
             return
-        if state["last"] is not None and clock() - state["last"] < cooldown:
-            return
-        state["last"] = clock()
+        state["child_at"] = clock()
         state["child"] = spawn(at)
     return on_return
 
