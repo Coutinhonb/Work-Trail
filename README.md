@@ -32,8 +32,8 @@
 **系统要求**：Windows 10 / 11，Python 3.10+（建议 [python.org](https://www.python.org/downloads/) 安装版）。
 
 ```powershell
-git clone <本仓库地址>
-cd <仓库目录>
+git clone https://github.com/Coutinhonb/Work-Trail.git
+cd Work-Trail
 ```
 
 （可选）配置 DeepSeek，让提醒更像人话：
